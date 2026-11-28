@@ -6,7 +6,7 @@ rust-version = "1.70"
 description = "Batteries-included mock server for LLM APIs and agents — OpenAI, Anthropic, Gemini, Bedrock and more. Run agentic workflows with zero provider tokens."
 license = "Apache-2.0"
 repository = "https://github.com/vidaiUK/VidaiMock"
-homepage = "https://vidai.uk"
+homepage = "https://vidaicontrol.com/developers/mock/"
 documentation = "https://docs.rs/vidaimock"
 readme = "README.md"
 keywords = ["mock", "llm", "openai", "anthropic", "testing"]
@@ -22,6 +22,7 @@ include = [
     "/config/**/*",
     "/README.md",
     "/LICENSE",
+    "/NOTICE",
     "/CHANGELOG.md",
 ]
 
