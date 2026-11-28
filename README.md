@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.70%2B-orange.svg)](https://www.rust-lang.org/)
 
-[Home Page](https://Vidai.uk) | [Documentation](https://docs.vidai.uk)
+[Home Page](https://vidaicontrol.com/developers/mock/) | [Documentation](https://docs.vidaicontrol.com)
 
 **Batteries-included mock server for LLM APIs and agents** — works instantly with OpenAI, Anthropic, Gemini, Bedrock, and more. Run ADK / LangGraph / LangChain agentic workflows against it without a single live-provider token. Zero config required.
 
@@ -401,7 +401,7 @@ curl -H "X-Vidai-Chaos-Drop: 100" http://localhost:8100/v1/chat/completions \
 
 The documentation for VidaiMock is available at our [Documentation Site](https://vidai.uk/docs/mock/intro/). 
 
-For more information about Vidai, visit our [Home Page](https://Vidai.uk).
+For more information about Vidai, visit our [Home Page](https://vidaicontrol.com).
 
 ## 🛠️ CLI Reference
 
