@@ -43,6 +43,14 @@
 {% if json.tools is defined and json.tools | length > 0 and not has_tool_result %}
   {% set has_tools = true %}
 {% endif %}
+{% set tool_name = "mock_function" %}
+{% if json.tools is defined and json.tools | length > 0 %}
+  {% if json.tools.0.name %}
+    {% set tool_name = json.tools.0.name %}
+  {% elif json.tools.0.function and json.tools.0.function.name %}
+    {% set tool_name = json.tools.0.function.name %}
+  {% endif %}
+{% endif %}
 
 {
   "id": "resp_{{ uuid() }}",
@@ -70,7 +78,7 @@
       "id": "fc_{{ uuid() }}",
       "type": "function_call",
       "call_id": "call_mock_{{ random_int(min=1000, max=9999) }}",
-      "name": "{{ json.tools.0.name | default(value='mock_function') }}",
+      "name": "{{ tool_name }}",
       "arguments": "{\"city\":\"Paris\"}",
       "status": "completed"
     }
@@ -94,7 +102,7 @@
 {% endif %}
   ],
   "parallel_tool_calls": true,
-  "previous_response_id": null,
+  "previous_response_id": {% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},
   "reasoning": {"effort": "medium", "summary": null},
   "service_tier": "default",
   "store": true,

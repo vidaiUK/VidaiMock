@@ -56,7 +56,7 @@ No configuration needed. These providers work immediately:
 | Provider | Endpoint | Streaming |
 |----------|----------|-----------|
 | **OpenAI Chat** | `/v1/chat/completions` | ✅ |
-| **OpenAI Responses** | `/v1/responses` (+ `GET`/`DELETE /v1/responses/{id}`, `/input_items`) | ✅ (typed SSE events) |
+| **OpenAI Responses** | `/v1/responses` (+ WebSocket `GET /v1/responses`, `GET`/`DELETE /v1/responses/{id}`, `/input_items`) | ✅ (typed SSE events & WebSocket) |
 | **OpenAI Legacy Completions** | `/v1/completions` | ✅ |
 | **OpenAI Embeddings** | `/v1/embeddings` | — |
 | **OpenAI Images** | `/v1/images/generations`, `/edits`, `/variations` | — |
@@ -298,6 +298,15 @@ curl -N http://localhost:8100/v1/responses \
   -H "Content-Type: application/json" \
   -d '{"model": "gpt-4o-mini", "input": "Say hello", "stream": true}'
 
+# OpenAI Responses API (WebSocket mode — Codex / OpenAI-Beta: responses_websockets=...)
+# Connect to ws://localhost:8100/v1/responses and send:
+#   {"type":"response.create","model":"gpt-4o","input":"Say hello"}
+# Supports previous_response_id chaining, generate:false warmup frames, tool loops,
+# and pre-upgrade X-Mock-Status / ?chaos_status= error injection.
+websocat -n ws://localhost:8100/v1/responses \
+  -H "OpenAI-Beta: responses_websockets=2026-02-06" \
+  <<< '{"type": "response.create", "model": "gpt-4o", "input": "Say hello"}'
+
 # Streaming with usage reporting
 curl -N http://localhost:8100/v1/chat/completions \
   -H "Content-Type: application/json" \
@@ -452,6 +461,9 @@ response_template: "my/template.j2"  # Tera template path (HTTP 2xx responses)
 error_template: "my/error.j2"        # Tera template path (HTTP 4xx / 5xx responses)
 status_code: "200"                   # HTTP status — static or Tera expression
 priority: 10                         # Higher matches first
+websocket:                           # Optional WebSocket transport support
+  enabled: true
+  protocol: "openai-responses"
 stream:
   enabled: true
   frame_format: raw                  # "raw" = template controls SSE framing

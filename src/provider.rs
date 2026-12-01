@@ -76,6 +76,18 @@ pub struct ProviderConfig {
     /// Scripted responses picked per request. See `scenarios` in the docs.
     #[serde(default)]
     pub scenarios: Option<ScenarioConfig>,
+    /// Optional WebSocket transport configuration (e.g. OpenAI Responses WS mode).
+    #[serde(default)]
+    pub websocket: Option<ProviderWebSocketConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderWebSocketConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Protocol handler identifier (e.g. "openai-responses").
+    /// Allows additional WebSocket endpoints (such as /v1/realtime) to opt in via YAML.
+    pub protocol: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -45,7 +45,7 @@ curl -N http://localhost:8100/v1/chat/completions \
 
 See [Streaming](../streaming.md) for the full framing contract.
 
-## Responses API — `POST /v1/responses`
+## Responses API — `POST /v1/responses` & WebSocket `GET /v1/responses`
 
 OpenAI's newer unified surface. Non-streaming returns the typed `output[]`
 envelope; streaming emits the typed event lifecycle
@@ -61,6 +61,15 @@ curl http://localhost:8100/v1/responses -H "Content-Type: application/json" \
 curl -N http://localhost:8100/v1/responses -H "Content-Type: application/json" \
   -d '{"model": "gpt-4o-mini", "input": "Say hello", "stream": true}'
 ```
+
+### WebSocket mode (`ws://.../v1/responses`)
+
+`GET /v1/responses` also accepts WebSocket upgrades (including `OpenAI-Beta: responses_websockets=...` headers used by Codex and OpenAI SDKs):
+
+- Send `{"type": "response.create", ...}` text frames and receive each Responses API lifecycle event as an individual JSON text frame.
+- **Multi-turn continuation:** pass `previous_response_id` on subsequent frames on the same socket; VidaiMock inherits prior `model`, `instructions`, and `tools` and terminates tool loops when `function_call_output` items arrive.
+- **Warmup / prewarm:** send `response.create` with `"generate": false, "input": [], "store": false` to cache a `response_id` without emitting assistant text or tool calls.
+- **Error testing:** invalid JSON, unknown event types, or unknown `previous_response_id` values emit structured `{"type": "error", ...}` WebSocket frames; `X-Mock-Status` / `?chaos_status=` / `X-Vidai-Chaos-Drop` reject the HTTP upgrade before handshake with an OpenAI JSON error envelope.
 
 ## Embeddings — `POST /v1/embeddings`
 

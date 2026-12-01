@@ -119,7 +119,7 @@ pub async fn create_app(
     register_default!("/v1/models", get, models_handler);
     register_default!("/v1/embeddings", post, mock_handler);
     register_default!("/v1/images/generations", post, mock_handler);
-    register_default!("/v1/responses", post, mock_handler);
+    register_default!("/v1/responses", any, mock_handler);
     register_default!("/v1/moderations", post, mock_handler);
 
     // Error simulator
@@ -284,6 +284,7 @@ mod tests {
             methods: None,
             body_encoding: None,
             scenarios: None,
+            websocket: None,
         };
         registry.add_provider(config).unwrap();
         Arc::new(registry)
@@ -416,6 +417,7 @@ mod tests {
                 methods: None,
                 body_encoding: None,
                 scenarios: None,
+                websocket: None,
             })
             .unwrap();
 
@@ -435,6 +437,7 @@ mod tests {
                 methods: None,
                 body_encoding: None,
                 scenarios: None,
+                websocket: None,
             })
             .unwrap();
 
@@ -454,6 +457,7 @@ mod tests {
                 methods: None,
                 body_encoding: None,
                 scenarios: None,
+                websocket: None,
             })
             .unwrap();
 

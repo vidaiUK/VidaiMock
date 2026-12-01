@@ -1,6 +1,11 @@
 name: "openai-responses"
 matcher: "^/v1/responses"
+methods: ["POST", "GET"]
 response_template: "openai/responses.json.j2"
+error_template: "openai/error.json.j2"
+websocket:
+  enabled: true
+  protocol: "openai-responses"
 stream:
   enabled: true
   frame_format: raw

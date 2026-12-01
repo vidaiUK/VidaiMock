@@ -31,7 +31,14 @@
   {%- endif -%}
 {%- endif -%}
 {%- set is_tool_mode = json.tools and json.tools | length > 0 and not has_tool_result -%}
-{%- set tool_name = json.tools.0.name | default(value='mock_function') -%}
+{%- set tool_name = 'mock_function' -%}
+{%- if json.tools and json.tools | length > 0 -%}
+  {%- if json.tools.0.name -%}
+    {%- set tool_name = json.tools.0.name -%}
+  {%- elif json.tools.0.function and json.tools.0.function.name -%}
+    {%- set tool_name = json.tools.0.function.name -%}
+  {%- endif -%}
+{%- endif -%}
 {#- Closing events follow the last delta. start.j2 emits 4 events for text (0-3) and 3 for a function call (0-2); one delta per chunk follows. -#}
 {%- if is_tool_mode %}{% set seq0 = 3 + chunk_count %}{% else %}{% set seq0 = 4 + chunk_count %}{% endif -%}
 {% if is_tool_mode -%}
@@ -42,7 +49,7 @@ event: response.output_item.done
 data: {"type":"response.output_item.done","sequence_number":{{ seq0 + 1 }},"output_index":0,"item":{"id":"fc_{{ uuid }}","type":"function_call","call_id":"call_{{ uuid }}","name":"{{ tool_name }}","arguments":"{\"city\":\"Paris\"}","status":"completed"}}
 
 event: response.completed
-data: {"type":"response.completed","sequence_number":{{ seq0 + 2 }},"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"completed","model":"{{ json.model | default(value='gpt-4o-mini') }}","output":[{"id":"fc_{{ uuid }}","type":"function_call","call_id":"call_{{ uuid }}","name":"{{ tool_name }}","arguments":"{\"city\":\"Paris\"}","status":"completed"}],"usage":{{ u::responses(o=usage_override, input=18, output=25) }}}}
+data: {"type":"response.completed","sequence_number":{{ seq0 + 2 }},"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"completed","model":"{{ json.model | default(value='gpt-4o-mini') }}","previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[{"id":"fc_{{ uuid }}","type":"function_call","call_id":"call_{{ uuid }}","name":"{{ tool_name }}","arguments":"{\"city\":\"Paris\"}","status":"completed"}],"usage":{{ u::responses(o=usage_override, input=18, output=25) }}}}
 {%- else -%}
 event: response.output_text.done
 data: {"type":"response.output_text.done","sequence_number":{{ seq0 }},"output_index":0,"content_index":0,"text":{{ stream_text | json_encode() }}}
@@ -54,5 +61,5 @@ event: response.output_item.done
 data: {"type":"response.output_item.done","sequence_number":{{ seq0 + 2 }},"output_index":0,"item":{"id":"msg_{{ uuid }}","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":{{ stream_text | json_encode() }},"annotations":[]}]}}
 
 event: response.completed
-data: {"type":"response.completed","sequence_number":{{ seq0 + 3 }},"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"completed","model":"{{ json.model | default(value='gpt-4o-mini') }}","output":[{"id":"msg_{{ uuid }}","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":{{ stream_text | json_encode() }},"annotations":[]}]}],"usage":{{ u::responses(o=usage_override, input=18, output=25) }}}}
+data: {"type":"response.completed","sequence_number":{{ seq0 + 3 }},"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"completed","model":"{{ json.model | default(value='gpt-4o-mini') }}","previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[{"id":"msg_{{ uuid }}","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":{{ stream_text | json_encode() }},"annotations":[]}]}],"usage":{{ u::responses(o=usage_override, input=18, output=25) }}}}
 {%- endif %}

@@ -37,7 +37,7 @@ name = "vidaimock"
 path = "src/main.rs"
 
 [dependencies]
-axum = "0.8.7"
+axum = { version = "0.8.7", features = ["ws"] }
 clap = { version = "4.5.53", features = ["derive"] }
 config = "0.15.19"
 mimalloc = "0.1.48"
@@ -70,6 +70,7 @@ multer = "3"
 [dev-dependencies]
 reqwest = { version = "0.12.25", features = ["json", "multipart"] }
 proptest = "1.6.0"
+tokio-tungstenite = "0.28"
 
 [profile.release]
 lto = true

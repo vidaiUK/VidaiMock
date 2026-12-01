@@ -1,0 +1,12 @@
+{% import "usage/macros.j2" as u -%}
+{#- OpenAI Responses WebSocket warmup (`generate: false`) lifecycle.
+    Emits response.created -> response.in_progress -> response.completed with
+    empty `output: []` so the client caches a response_id without assistant output. -#}
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":"{{ json.model | default(value='gpt-4o-mini') }}","previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":null}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":"{{ json.model | default(value='gpt-4o-mini') }}","previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":null}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"completed","model":"{{ json.model | default(value='gpt-4o-mini') }}","previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":{{ u::responses(o=usage_override, input=0, output=0) }}}}

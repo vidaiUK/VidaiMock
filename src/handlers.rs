@@ -20,13 +20,12 @@
 use crate::replacer::Replacer;
 use axum::{
     body::Bytes,
-    extract::{Json, OriginalUri, Query},
+    extract::{FromRequest, FromRequestParts, Json, OriginalUri, Query, Request},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Extension,
 };
 use futures::stream::{self};
-use futures::StreamExt;
 use rand::Rng;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -35,6 +34,7 @@ use std::sync::Arc;
 use tokio::time::{sleep, Duration};
 
 use crate::config::AppConfig;
+use crate::provider::{ProviderConfig, ProviderRegistry};
 // use crate::formats::load_response; // Function removed/unused
 
 #[derive(Clone)]
@@ -44,7 +44,7 @@ pub struct AppState {
 }
 
 /// Apply configured latency delay for realistic simulation mode
-async fn apply_latency(config: &AppConfig, headers: &HeaderMap) {
+pub(crate) async fn apply_latency(config: &AppConfig, headers: &HeaderMap) {
     let mut base = config.latency.base_ms;
     let mut jitter_pct = config.latency.jitter_pct;
 
@@ -76,7 +76,7 @@ async fn apply_latency(config: &AppConfig, headers: &HeaderMap) {
 /// rendering picks the error_template), emit a deliberately malformed body,
 /// or pass through.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ChaosOutcome {
+pub(crate) enum ChaosOutcome {
     None,
     /// Force this status code; downstream will render provider error_template.
     ForceStatus(u16),
@@ -86,7 +86,7 @@ enum ChaosOutcome {
 
 /// Rolls the configured chaos dice and tells the caller what to do.
 /// Returns ChaosOutcome::None when no chaos fires.
-fn roll_chaos(config: &AppConfig, headers: &HeaderMap) -> ChaosOutcome {
+pub(crate) fn roll_chaos(config: &AppConfig, headers: &HeaderMap) -> ChaosOutcome {
     let mut drop_pct = config.chaos.drop_pct;
     let mut malformed_pct = config.chaos.malformed_pct;
 
@@ -120,7 +120,7 @@ fn roll_chaos(config: &AppConfig, headers: &HeaderMap) -> ChaosOutcome {
 /// `ChaosOverride` means a failure was explicitly injected and the response body
 /// should be rendered from the provider's `error_template` if available.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum StatusSource {
+pub(crate) enum StatusSource {
     /// Default 200 or provider-configured non-error status.
     Default,
     /// Status injected by X-Mock-Status header, ?chaos_status query, or
@@ -136,7 +136,7 @@ enum StatusSource {
 ///   4. Provider status_code config (static or Tera-rendered)
 ///   5. Default 200
 /// Returns `(status, source)` so callers can distinguish default vs override.
-fn resolve_status_code(
+pub(crate) fn resolve_status_code(
     chaos: ChaosOutcome,
     headers: &HeaderMap,
     query_params: &HashMap<String, String>,
@@ -202,14 +202,38 @@ pub async fn status_handler(Extension(state): Extension<Arc<AppState>>) -> Json<
     Json(state.config.as_ref().clone())
 }
 
-pub async fn mock_handler(
-    Extension(state): Extension<Arc<AppState>>,
-    method: axum::http::Method,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-    Query(query_params): Query<HashMap<String, String>>,
-    body: axum::body::Bytes,
-) -> impl IntoResponse {
+pub async fn mock_handler(Extension(state): Extension<Arc<AppState>>, req: Request) -> Response {
+    let (mut parts, body) = req.into_parts();
+    let uri = OriginalUri::from_request_parts(&mut parts, &())
+        .await
+        .map(|u| u.0)
+        .unwrap_or_else(|_| parts.uri.clone());
+    let query_params = Query::<HashMap<String, String>>::from_request_parts(&mut parts, &())
+        .await
+        .map(|q| q.0)
+        .unwrap_or_default();
+    let path = uri.path().to_string();
+    let method = parts.method.clone();
+    let headers = parts.headers.clone();
+
+    if let Some(provider) = state.registry.find_provider_for(&path, method.as_str()) {
+        if crate::websocket::should_handle_websocket(provider, &method, &headers) {
+            return crate::websocket::handle_upgrade(
+                state.clone(),
+                provider.clone(),
+                parts,
+                &path,
+                query_params,
+            )
+            .await;
+        }
+    }
+
+    let body = match Bytes::from_request(Request::from_parts(parts, body), &()).await {
+        Ok(b) => b,
+        Err(rejection) => return rejection.into_response(),
+    };
+
     // Any method, any body: JSON, multipart (audio uploads, image edits) or
     // none at all (GET/DELETE on id-addressed resources).
     let request_json = parse_request_body(&headers, body).await;
@@ -231,10 +255,10 @@ pub async fn mock_handler(
     }
 
     // Check for streaming request
-    let is_streaming_path = uri.path().contains(":streamGenerateContent")
-        || uri.path().contains("/converse-stream")
-        || uri.path().contains("/invoke-with-response-stream")
-        || uri.path().ends_with("/stream");
+    let is_streaming_path = path.contains(":streamGenerateContent")
+        || path.contains("/converse-stream")
+        || path.contains("/invoke-with-response-stream")
+        || path.ends_with("/stream");
 
     if is_streaming_path
         || request_json
@@ -253,19 +277,10 @@ pub async fn mock_handler(
         .into_response();
     }
 
-    let path = uri.path();
-
     // 1. Try to find a matching provider in the registry
-    if let Some(provider) = state.registry.find_provider_for(path, method.as_str()) {
-        let mut header_map = HashMap::new();
-        for (k, v) in headers.iter() {
-            header_map.insert(k.to_string(), v.to_str().unwrap_or_default().to_string());
-        }
-        let path_segments: Vec<String> = path
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .collect();
+    if let Some(provider) = state.registry.find_provider_for(&path, method.as_str()) {
+        let header_map = headers_to_map(&headers);
+        let path_segments = path_segments_of(&path);
 
         // Build context
         let mut context = Replacer::build_context(
@@ -273,24 +288,13 @@ pub async fn mock_handler(
             &header_map,
             &query_params,
             &path_segments,
-            &request_model(&request_json, path, &provider.name),
+            &request_model(&request_json, &path, &provider.name),
         );
 
         context.insert("method", method.as_str());
 
         // Process request_mapping: Extract variables using Tera (e.g. prompt extraction)
-        for (key, expr) in &provider.request_mapping {
-            // Render the expression string using the current context
-            // Render the expression string using the registry's Tera (so filters are available)
-            let val = match state.registry.render_str(expr, &context) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!("Failed to evaluate mapping '{}': {}", key, e);
-                    continue;
-                }
-            };
-            context.insert(key, &val);
-        }
+        apply_request_mapping(provider, &state.registry, &mut context);
 
         if let Some(id) =
             crate::scenario::requested_id(provider, &state.registry, &headers, &context)
@@ -467,15 +471,8 @@ pub async fn streaming_handler(
     if let Some(provider_ref) = state.registry.find_provider(path) {
         let provider = provider_ref.clone();
         if let Some(stream_config) = provider.stream.clone() {
-            let mut header_map = HashMap::new();
-            for (k, v) in headers.iter() {
-                header_map.insert(k.to_string(), v.to_str().unwrap_or_default().to_string());
-            }
-            let path_segments: Vec<String> = path
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect();
+            let header_map = headers_to_map(&headers);
+            let path_segments = path_segments_of(path);
 
             let state_clone = state.clone(); // Clone Arc<AppState> for the stream
 
@@ -489,16 +486,7 @@ pub async fn streaming_handler(
             );
 
             // Process request_mapping
-            for (key, expr) in &provider.request_mapping {
-                let val = match state.registry.render_str(expr, &base_context) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::warn!("Failed to evaluate mapping '{}': {}", key, e);
-                        continue;
-                    }
-                };
-                base_context.insert(key, &val);
-            }
+            apply_request_mapping(&provider, &state.registry, &mut base_context);
 
             if let Some(id) =
                 crate::scenario::requested_id(&provider, &state.registry, &headers, &base_context)
@@ -515,30 +503,9 @@ pub async fn streaming_handler(
             }
 
             // Simulate chunks (for now, still split by whitespace until we implement better tokenization/generation)
-            let full_response = if let Some(template_path) = &provider.response_template {
-                render_path(&state.registry, template_path, &base_context)
-            } else if let Some(body) = &provider.response_body {
-                render_inline(&state.registry, body, &base_context)
-            } else {
-                String::new()
-            };
+            let full_response = render_provider_body(&provider, &state.registry, &base_context);
 
-            // Extract content to stream
-            // Support Tool Calls: extract_content returns Value
-            let (content_val, has_tool_calls) = extract_content_value(&full_response);
-
-            let chunks: Vec<serde_json::Value> = if has_tool_calls {
-                // If tool calls exist, send as a single chunk.
-                vec![content_val]
-            } else if let Some(s) = content_val.as_str() {
-                // Otherwise, split the string content into chunks by whitespace (per-word chunked streaming).
-                s.split_whitespace()
-                    .map(|w| serde_json::Value::String(format!("{} ", w)))
-                    .collect()
-            } else {
-                // Fallback: single chunk if not string or not split-able.
-                vec![content_val]
-            };
+            let chunks = chunk_response_content(&full_response);
 
             // Total chunk count, visible to every lifecycle template (start, chunk, stop).
             // on_chunk also gets a zero-based `chunk_index` (issue #11).
@@ -596,31 +563,7 @@ pub async fn streaming_handler(
                 stream_status.is_client_error() || stream_status.is_server_error();
             let _ = stream_source; // currently unused; kept for future splits
             if is_error_status {
-                base_context.insert("status_code", &stream_status.as_u16());
-                let chosen_template = provider
-                    .error_template
-                    .as_deref()
-                    .or(provider.response_template.as_deref());
-                let body = if let Some(tpl) = chosen_template {
-                    render_path(&state.registry, tpl, &base_context)
-                } else if let Some(b) = &provider.response_body {
-                    render_inline(&state.registry, b, &base_context)
-                } else {
-                    String::new()
-                };
-                let mut resp = Response::new(axum::body::Body::from(body));
-                *resp.status_mut() = stream_status;
-                resp.headers_mut().insert(
-                    axum::http::header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                );
-                apply_response_headers(
-                    resp.headers_mut(),
-                    &provider,
-                    &state.registry,
-                    &base_context,
-                );
-                return resp;
+                return render_error_response(&state, &provider, stream_status, &mut base_context);
             }
 
             base_context.insert("status_code", &stream_status.as_u16());
@@ -927,10 +870,102 @@ pub async fn streaming_handler(
         .into_response()
 }
 
+/// Convert an HTTP `HeaderMap` into a string map for Tera context binding.
+pub(crate) fn headers_to_map(headers: &HeaderMap) -> HashMap<String, String> {
+    let mut header_map = HashMap::new();
+    for (k, v) in headers.iter() {
+        header_map.insert(k.to_string(), v.to_str().unwrap_or_default().to_string());
+    }
+    header_map
+}
+
+/// Split a URI path into non-empty segments for Tera context binding.
+pub(crate) fn path_segments_of(path: &str) -> Vec<String> {
+    path.split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Evaluate `provider.request_mapping` expressions and insert them into `context`.
+pub(crate) fn apply_request_mapping(
+    provider: &ProviderConfig,
+    registry: &ProviderRegistry,
+    context: &mut tera::Context,
+) {
+    for (key, expr) in &provider.request_mapping {
+        match registry.render_str(expr, context) {
+            Ok(val) => context.insert(key, &val),
+            Err(e) => {
+                tracing::warn!("Failed to evaluate mapping '{}': {}", key, e);
+            }
+        }
+    }
+}
+
+/// Render a provider's configured `response_template` or inline `response_body`.
+pub(crate) fn render_provider_body(
+    provider: &ProviderConfig,
+    registry: &ProviderRegistry,
+    context: &tera::Context,
+) -> String {
+    if let Some(template_path) = &provider.response_template {
+        render_path(registry, template_path, context)
+    } else if let Some(body) = &provider.response_body {
+        render_inline(registry, body, context)
+    } else {
+        String::new()
+    }
+}
+
+/// Split rendered provider output into streamable chunks (single structured chunk
+/// for tool calls, word-level chunks for text).
+pub(crate) fn chunk_response_content(full_response: &str) -> Vec<serde_json::Value> {
+    let (content_val, has_tool_calls) = extract_content_value(full_response);
+    if has_tool_calls {
+        vec![content_val]
+    } else if let Some(s) = content_val.as_str() {
+        s.split_whitespace()
+            .map(|w| serde_json::Value::String(format!("{} ", w)))
+            .collect()
+    } else {
+        vec![content_val]
+    }
+}
+
+/// Render a non-streaming JSON error response using the provider's `error_template`.
+pub(crate) fn render_error_response(
+    state: &Arc<AppState>,
+    provider: &ProviderConfig,
+    status: StatusCode,
+    context: &mut tera::Context,
+) -> Response {
+    context.insert("status_code", &status.as_u16());
+    let chosen_template = provider
+        .error_template
+        .as_deref()
+        .or(provider.response_template.as_deref());
+    let body = if let Some(tpl) = chosen_template {
+        render_path(&state.registry, tpl, context)
+    } else if let Some(b) = &provider.response_body {
+        render_inline(&state.registry, b, context)
+    } else {
+        String::new()
+    };
+    let mut resp = Response::new(axum::body::Body::from(body));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    apply_response_headers(resp.headers_mut(), provider, &state.registry, context);
+    resp
+}
+
 /// The model a response should report: the request's `model` field, else the
 /// model in the URL (Gemini/Vertex `.../models/{model}:action`, Bedrock
 /// `/model/{id}/...`), else `fallback` (the provider name).
-fn request_model(request_json: &Value, path: &str, fallback: &str) -> String {
+pub(crate) fn request_model(request_json: &Value, path: &str, fallback: &str) -> String {
     if let Some(m) = request_json
         .get("model")
         .and_then(Value::as_str)

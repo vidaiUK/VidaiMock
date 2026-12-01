@@ -33,15 +33,23 @@
   {%- endif -%}
 {%- endif -%}
 {%- set is_tool_mode = json.tools and json.tools | length > 0 and not has_tool_result -%}
+{%- set tool_name = 'mock_function' -%}
+{%- if json.tools and json.tools | length > 0 -%}
+  {%- if json.tools.0.name -%}
+    {%- set tool_name = json.tools.0.name -%}
+  {%- elif json.tools.0.function and json.tools.0.function.name -%}
+    {%- set tool_name = json.tools.0.function.name -%}
+  {%- endif -%}
+{%- endif -%}
 event: response.created
-data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":"{{ json.model | default(value='gpt-4o-mini') }}","output":[],"usage":null}}
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":"{{ json.model | default(value='gpt-4o-mini') }}","previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":null}}
 
 event: response.in_progress
-data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":"{{ json.model | default(value='gpt-4o-mini') }}","output":[],"usage":null}}
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":"{{ json.model | default(value='gpt-4o-mini') }}","previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":null}}
 
 {% if is_tool_mode -%}
 event: response.output_item.added
-data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"fc_{{ uuid }}","type":"function_call","call_id":"call_{{ uuid }}","name":"{{ json.tools.0.name | default(value='mock_function') }}","arguments":"","status":"in_progress"}}
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"fc_{{ uuid }}","type":"function_call","call_id":"call_{{ uuid }}","name":"{{ tool_name }}","arguments":"","status":"in_progress"}}
 {%- else -%}
 event: response.output_item.added
 data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"msg_{{ uuid }}","type":"message","role":"assistant","status":"in_progress","content":[]}}
