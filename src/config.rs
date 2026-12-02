@@ -104,7 +104,7 @@ pub struct Cli {
     /// Directory containing provider configurations
     #[arg(long)]
     pub config_dir: Option<PathBuf>,
-    
+
     /// Latency in milliseconds
     #[arg(long)]
     pub latency: Option<u64>,
@@ -120,7 +120,7 @@ pub struct Cli {
     /// Comma-separated list of endpoints to serve (overrides config)
     #[arg(long, value_delimiter = ',')]
     pub endpoints: Option<Vec<String>>,
-    
+
     /// Response format to use (openai, anthropic, etc.)
     #[arg(long)]
     pub format: Option<String>,
@@ -154,7 +154,10 @@ impl AppConfig {
     /// variables, defaults) behaves exactly as it does for the CLI, so an
     /// embedded server honours the same `mock-server.toml` and `VIDAIMOCK_*`
     /// variables.
-    pub fn for_embedded(config_dir: &std::path::Path, isolated: bool) -> Result<Self, config::ConfigError> {
+    pub fn for_embedded(
+        config_dir: &std::path::Path,
+        isolated: bool,
+    ) -> Result<Self, config::ConfigError> {
         let args = Cli {
             host: None,
             port: None,
@@ -180,11 +183,11 @@ impl AppConfig {
             .set_default("workers", num_cpus::get() as i64)?
             .set_default("log_level", "error")?
             .set_default("config_dir", "config")?;
-            // Latency & Endpoints defaults handled by serde(default)
+        // Latency & Endpoints defaults handled by serde(default)
 
         // Load from file if exists
         if args.config.exists() {
-             settings = settings.add_source(File::from(args.config.clone()));
+            settings = settings.add_source(File::from(args.config.clone()));
         }
 
         // Environment variables (e.g., VIDAIMOCK_PORT, VIDAIMOCK_WORKERS)
@@ -228,34 +231,41 @@ impl AppConfig {
         if let Some(cli_endpoints) = args.endpoints {
             let default_format = args.format.unwrap_or_else(|| "openai".to_string());
             let content_type = args.content_type.clone();
-            config.endpoints = cli_endpoints.into_iter().map(|s| {
-                if s.contains(':') {
-                    let parts: Vec<&str> = s.splitn(2, ':').collect();
-                    EndpointConfig {
-                        path: parts[0].to_string(),
-                        format: parts[1].to_string(),
-                        content_type: content_type.clone(),
+            config.endpoints = cli_endpoints
+                .into_iter()
+                .map(|s| {
+                    if s.contains(':') {
+                        let parts: Vec<&str> = s.splitn(2, ':').collect();
+                        EndpointConfig {
+                            path: parts[0].to_string(),
+                            format: parts[1].to_string(),
+                            content_type: content_type.clone(),
+                        }
+                    } else {
+                        EndpointConfig {
+                            path: s,
+                            format: default_format.clone(),
+                            content_type: content_type.clone(),
+                        }
                     }
-                } else {
-                    EndpointConfig {
-                        path: s,
-                        format: default_format.clone(),
-                        content_type: content_type.clone(),
-                    }
-                }
-            }).collect();
+                })
+                .collect();
         } else if let Some(format) = args.format {
-             // If only format is specified but no endpoints, we might want to override the format of existing default endpoints or add a default one.
-             if config.endpoints.is_empty() {
-                 let path = match format.as_str() {
-                     "anthropic" => "/v1/messages",
-                     "gemini" => "/v1beta/models/gemini-pro:generateContent",
-                     _ => "/v1/chat/completions",
-                 };
-                 config.endpoints.push(EndpointConfig { path: path.to_string(), format, content_type: args.content_type });
-             }
+            // If only format is specified but no endpoints, we might want to override the format of existing default endpoints or add a default one.
+            if config.endpoints.is_empty() {
+                let path = match format.as_str() {
+                    "anthropic" => "/v1/messages",
+                    "gemini" => "/v1beta/models/gemini-pro:generateContent",
+                    _ => "/v1/chat/completions",
+                };
+                config.endpoints.push(EndpointConfig {
+                    path: path.to_string(),
+                    format,
+                    content_type: args.content_type,
+                });
+            }
         }
-        
+
         Ok(config)
     }
 }
@@ -307,7 +317,13 @@ mod tests {
 
     #[test]
     fn test_cli_endpoints_override() {
-        let args = Cli::parse_from(&["mock-server", "--endpoints", "/custom1,/custom2", "--format", "echo"]);
+        let args = Cli::parse_from(&[
+            "mock-server",
+            "--endpoints",
+            "/custom1,/custom2",
+            "--format",
+            "echo",
+        ]);
         let config = AppConfig::build_config(args).unwrap();
         assert_eq!(config.endpoints.len(), 2);
         assert_eq!(config.endpoints[0].path, "/custom1");
@@ -318,7 +334,11 @@ mod tests {
 
     #[test]
     fn test_cli_endpoints_with_formats() {
-        let args = Cli::parse_from(&["mock-server", "--endpoints", "/v1/chat:openai,/v1/test:echo"]);
+        let args = Cli::parse_from(&[
+            "mock-server",
+            "--endpoints",
+            "/v1/chat:openai,/v1/test:echo",
+        ]);
         let config = AppConfig::build_config(args).unwrap();
         assert_eq!(config.endpoints.len(), 2);
         assert_eq!(config.endpoints[0].path, "/v1/chat");

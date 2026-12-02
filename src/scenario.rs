@@ -82,15 +82,23 @@ pub(crate) async fn respond(
     headers: &HeaderMap,
 ) -> Response {
     let registry = &state.registry;
-    let dir = provider.scenarios.as_ref().map(|c| c.dir.as_str()).unwrap_or_default();
+    let dir = provider
+        .scenarios
+        .as_ref()
+        .map(|c| c.dir.as_str())
+        .unwrap_or_default();
     let stream_tpl = find(registry, dir, id, STREAM_EXT);
     let body_tpl = find(registry, dir, id, BODY_EXT);
 
     if stream_tpl.is_none() && body_tpl.is_none() {
         // A mis-wired test should fail loudly, not get a default answer.
-        let msg = format!("Unknown scenario '{id}' for provider '{}' (looked in scenarios/{dir}/)", provider.name);
+        let msg = format!(
+            "Unknown scenario '{id}' for provider '{}' (looked in scenarios/{dir}/)",
+            provider.name
+        );
         tracing::warn!("{msg}");
-        let body = serde_json::json!({"error": {"message": msg, "type": "vidaimock_scenario_not_found"}});
+        let body =
+            serde_json::json!({"error": {"message": msg, "type": "vidaimock_scenario_not_found"}});
         return json_response(StatusCode::INTERNAL_SERVER_ERROR, body.to_string());
     }
 
@@ -104,7 +112,9 @@ pub(crate) async fn respond(
 
     let is_error = status.is_client_error() || status.is_server_error();
     let mut resp = match (streaming && !is_error, &stream_tpl, &body_tpl) {
-        (true, Some(tpl), _) => stream_response(state, provider, render_path(registry, tpl, ctx), headers),
+        (true, Some(tpl), _) => {
+            stream_response(state, provider, render_path(registry, tpl, ctx), headers)
+        }
         (_, _, Some(tpl)) => json_response(status, render_path(registry, tpl, ctx)),
         // Error status with only a stream file: send it as a plain body.
         (_, Some(tpl), None) => json_response(status, render_path(registry, tpl, ctx)),
@@ -118,7 +128,10 @@ pub(crate) async fn respond(
 fn json_response(status: StatusCode, body: String) -> Response {
     let mut resp = Response::new(axum::body::Body::from(body));
     *resp.status_mut() = status;
-    resp.headers_mut().insert(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     resp
 }
 
@@ -142,7 +155,10 @@ pub(crate) fn sse_writes(script: &str) -> Vec<Write> {
                 delay = ms.trim().parse::<u64>().ok().map(Duration::from_millis);
             } else if trimmed == ":vidai-split" {
                 if !current.is_empty() {
-                    writes.push(Write { delay: delay.take(), bytes: std::mem::take(&mut current).into_bytes() });
+                    writes.push(Write {
+                        delay: delay.take(),
+                        bytes: std::mem::take(&mut current).into_bytes(),
+                    });
                 }
             } else {
                 current.push_str(trimmed);
@@ -150,7 +166,10 @@ pub(crate) fn sse_writes(script: &str) -> Vec<Write> {
             }
         }
         current.push('\n'); // terminate the event
-        writes.push(Write { delay, bytes: current.into_bytes() });
+        writes.push(Write {
+            delay,
+            bytes: current.into_bytes(),
+        });
     }
     writes
 }
@@ -176,16 +195,28 @@ fn split_events(script: &str) -> Vec<String> {
     events
 }
 
-fn stream_response(state: &AppState, provider: &ProviderConfig, script: String, headers: &HeaderMap) -> Response {
-    let aws = provider.stream.as_ref().and_then(|s| s.encoding.as_deref()) == Some("aws-event-stream");
+fn stream_response(
+    state: &AppState,
+    provider: &ProviderConfig,
+    script: String,
+    headers: &HeaderMap,
+) -> Response {
+    let aws =
+        provider.stream.as_ref().and_then(|s| s.encoding.as_deref()) == Some("aws-event-stream");
     let writes: Vec<Write> = if aws {
         let mode = crate::aws_event_stream::AwsPayload::from_config(
-            provider.stream.as_ref().and_then(|s| s.aws_payload.as_deref()));
+            provider
+                .stream
+                .as_ref()
+                .and_then(|s| s.aws_payload.as_deref()),
+        );
         split_events(&script)
             .into_iter()
             .map(|event| Write {
                 delay: sse_writes(&event).first().and_then(|w| w.delay),
-                bytes: crate::aws_event_stream::AwsEventStreamEncoder::encode_template_output(&event, mode),
+                bytes: crate::aws_event_stream::AwsEventStreamEncoder::encode_template_output(
+                    &event, mode,
+                ),
             })
             .collect()
     } else {
@@ -201,17 +232,28 @@ fn stream_response(state: &AppState, provider: &ProviderConfig, script: String, 
         .unwrap_or(state.config.chaos.trickle_ms);
     let default_gap = (trickle > 0).then(|| Duration::from_millis(trickle));
 
-    let stream = futures::stream::unfold(writes.into_iter().enumerate(), move |mut it| async move {
-        let (i, w) = it.next()?;
-        if let Some(d) = w.delay.or(if i > 0 { default_gap } else { None }) {
-            tokio::time::sleep(d).await;
-        }
-        Some((Ok::<_, Infallible>(axum::body::Bytes::from(w.bytes)), it))
-    });
+    let stream =
+        futures::stream::unfold(writes.into_iter().enumerate(), move |mut it| async move {
+            let (i, w) = it.next()?;
+            if let Some(d) = w.delay.or(if i > 0 { default_gap } else { None }) {
+                tokio::time::sleep(d).await;
+            }
+            Some((Ok::<_, Infallible>(axum::body::Bytes::from(w.bytes)), it))
+        });
     let mut resp = Response::new(axum::body::Body::from_stream(stream));
-    let ct = if aws { "application/vnd.amazon.eventstream" } else { "text/event-stream" };
-    resp.headers_mut().insert(axum::http::header::CONTENT_TYPE, HeaderValue::from_static(ct));
-    resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let ct = if aws {
+        "application/vnd.amazon.eventstream"
+    } else {
+        "text/event-stream"
+    };
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static(ct),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
     resp
 }
 
@@ -224,8 +266,26 @@ mod tests {
         let script = "event: a\ndata: {\"x\":1}\n\n:vidai-delay 250\nevent: b\ndata: {\"y\":\n:vidai-split\ndata: 2}\n\n\n";
         let w = sse_writes(script);
         assert_eq!(w.len(), 3);
-        assert_eq!(w[0], Write { delay: None, bytes: b"event: a\ndata: {\"x\":1}\n\n".to_vec() });
-        assert_eq!(w[1], Write { delay: Some(Duration::from_millis(250)), bytes: b"event: b\ndata: {\"y\":\n".to_vec() });
-        assert_eq!(w[2], Write { delay: None, bytes: b"data: 2}\n\n".to_vec() });
+        assert_eq!(
+            w[0],
+            Write {
+                delay: None,
+                bytes: b"event: a\ndata: {\"x\":1}\n\n".to_vec()
+            }
+        );
+        assert_eq!(
+            w[1],
+            Write {
+                delay: Some(Duration::from_millis(250)),
+                bytes: b"event: b\ndata: {\"y\":\n".to_vec()
+            }
+        );
+        assert_eq!(
+            w[2],
+            Write {
+                delay: None,
+                bytes: b"data: 2}\n\n".to_vec()
+            }
+        );
     }
 }

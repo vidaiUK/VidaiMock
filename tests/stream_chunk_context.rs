@@ -79,13 +79,31 @@ async fn on_chunk_receives_index_and_count() {
         .filter(|f| f.starts_with("event: chunk"))
         .collect();
 
-    assert_eq!(chunk_frames.len(), 2, "expected two chunk frames, wire:\n{body}");
-    assert!(chunk_frames[0].contains("data: index=0 count=2 chunk=same |"), "frame 0: {}", chunk_frames[0]);
-    assert!(chunk_frames[1].contains("data: index=1 count=2 chunk=same |"), "frame 1: {}", chunk_frames[1]);
+    assert_eq!(
+        chunk_frames.len(),
+        2,
+        "expected two chunk frames, wire:\n{body}"
+    );
+    assert!(
+        chunk_frames[0].contains("data: index=0 count=2 chunk=same |"),
+        "frame 0: {}",
+        chunk_frames[0]
+    );
+    assert!(
+        chunk_frames[1].contains("data: index=1 count=2 chunk=same |"),
+        "frame 1: {}",
+        chunk_frames[1]
+    );
 
     // The count is known before the first chunk, so start/stop can use it too.
-    assert!(body.contains("event: start\ndata: count=2"), "start frame, wire:\n{body}");
-    assert!(body.contains("event: stop\ndata: count=2"), "stop frame, wire:\n{body}");
+    assert!(
+        body.contains("event: start\ndata: count=2"),
+        "start frame, wire:\n{body}"
+    );
+    assert!(
+        body.contains("event: stop\ndata: count=2"),
+        "stop frame, wire:\n{body}"
+    );
 
     server.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -101,7 +119,11 @@ fn sequence_numbers(wire: &str) -> Vec<u64> {
 }
 
 async fn responses_stream(body: serde_json::Value) -> String {
-    let server = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
+    let server = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
     let wire = reqwest::Client::new()
         .post(format!("{}/v1/responses", server.base_url()))
         .json(&body)
@@ -125,9 +147,16 @@ async fn bundled_responses_text_stream_sequence_is_contiguous() {
     .await;
     let seq = sequence_numbers(&wire);
     let deltas = wire.matches("event: response.output_text.delta").count();
-    assert!(deltas >= 2, "need a multi-chunk reply to test this, wire:\n{wire}");
+    assert!(
+        deltas >= 2,
+        "need a multi-chunk reply to test this, wire:\n{wire}"
+    );
     // 4 start events + one per delta + 4 stop events
-    assert_eq!(seq, (0..(8 + deltas) as u64).collect::<Vec<_>>(), "wire:\n{wire}");
+    assert_eq!(
+        seq,
+        (0..(8 + deltas) as u64).collect::<Vec<_>>(),
+        "wire:\n{wire}"
+    );
 }
 
 #[tokio::test]
@@ -138,7 +167,11 @@ async fn bundled_responses_tool_stream_sequence_is_contiguous() {
     }))
     .await;
     // 3 start events + 1 arguments delta + 3 stop events
-    assert_eq!(sequence_numbers(&wire), (0..7).collect::<Vec<_>>(), "wire:\n{wire}");
+    assert_eq!(
+        sequence_numbers(&wire),
+        (0..7).collect::<Vec<_>>(),
+        "wire:\n{wire}"
+    );
 }
 
 /// Every closing event repeats exactly the text the deltas streamed, so a
@@ -161,12 +194,21 @@ async fn bundled_responses_done_text_matches_streamed_deltas() {
         .collect();
     assert!(!streamed.is_empty(), "wire:\n{wire}");
 
-    let done = of("response.output_text.done").next().expect("output_text.done");
+    let done = of("response.output_text.done")
+        .next()
+        .expect("output_text.done");
     assert_eq!(done["text"], streamed.as_str());
-    let part = of("response.content_part.done").next().expect("content_part.done");
+    let part = of("response.content_part.done")
+        .next()
+        .expect("content_part.done");
     assert_eq!(part["part"]["text"], streamed.as_str());
-    let item = of("response.output_item.done").next().expect("output_item.done");
+    let item = of("response.output_item.done")
+        .next()
+        .expect("output_item.done");
     assert_eq!(item["item"]["content"][0]["text"], streamed.as_str());
     let completed = of("response.completed").next().expect("response.completed");
-    assert_eq!(completed["response"]["output"][0]["content"][0]["text"], streamed.as_str());
+    assert_eq!(
+        completed["response"]["output"][0]["content"][0]["text"],
+        streamed.as_str()
+    );
 }

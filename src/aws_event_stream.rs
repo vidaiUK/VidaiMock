@@ -17,8 +17,8 @@
  * VidaiMock: High-performance LLM API Mock Server.
  */
 
-use crc32fast::Hasher;
 use base64::prelude::*;
+use crc32fast::Hasher;
 
 pub struct AwsEventStreamEncoder;
 
@@ -108,7 +108,9 @@ impl AwsEventStreamEncoder {
                 let data = data.trim();
                 out.extend(match mode {
                     AwsPayload::Bytes => Self::encode_chunk(data),
-                    AwsPayload::Json => Self::encode_event(event_type.as_deref().unwrap_or("chunk"), data),
+                    AwsPayload::Json => {
+                        Self::encode_event(event_type.as_deref().unwrap_or("chunk"), data)
+                    }
                 });
             }
         }

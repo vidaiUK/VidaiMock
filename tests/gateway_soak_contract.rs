@@ -73,7 +73,11 @@ fn chat_body() -> serde_json::Value {
 /// error. This is the same shape, compressed.
 #[tokio::test]
 async fn sustained_concurrent_load_has_no_errors() {
-    let server = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
+    let server = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
     let url = format!("{}/v1/chat/completions", server.base_url());
     let client = reqwest::Client::new();
 
@@ -96,10 +100,16 @@ async fn sustained_concurrent_load_has_no_errors() {
             let (status, json) = h.await.expect("task panicked").expect("request failed");
             assert_eq!(status, 200, "round {}: every request must succeed", round);
             // The runner validates bodies, not just status codes.
-            assert_eq!(json["object"], "chat.completion",
-                "round {}: response shape must stay stable", round);
-            assert!(json["choices"][0]["message"]["content"].is_string(),
-                "round {}: completion must carry content", round);
+            assert_eq!(
+                json["object"], "chat.completion",
+                "round {}: response shape must stay stable",
+                round
+            );
+            assert!(
+                json["choices"][0]["message"]["content"].is_string(),
+                "round {}: completion must carry content",
+                round
+            );
         }
     }
 
@@ -112,7 +122,11 @@ async fn sustained_concurrent_load_has_no_errors() {
 /// missed liveness check, so health must not be starved by request load.
 #[tokio::test]
 async fn health_stays_live_under_load() {
-    let server = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
+    let server = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
     let chat_url = format!("{}/v1/chat/completions", server.base_url());
     let health_url = format!("{}/health", server.base_url());
     let client = reqwest::Client::new();
@@ -157,17 +171,28 @@ async fn configured_latency_is_actually_applied() {
     let url = format!("{}/v1/chat/completions", server.base_url());
 
     let start = Instant::now();
-    let r = reqwest::Client::new().post(&url).json(&chat_body()).send().await.unwrap();
+    let r = reqwest::Client::new()
+        .post(&url)
+        .json(&chat_body())
+        .send()
+        .await
+        .unwrap();
     let elapsed = start.elapsed();
 
     assert_eq!(r.status(), 200);
     // Allow generous slack for scheduling; the point is that the delay exists
     // and is in the right ballpark, not that it is precise.
-    assert!(elapsed >= Duration::from_millis(LATENCY_MS - 50),
+    assert!(
+        elapsed >= Duration::from_millis(LATENCY_MS - 50),
         "configured latency of {}ms must delay the response; took {:?}",
-        LATENCY_MS, elapsed);
-    assert!(elapsed < Duration::from_millis(LATENCY_MS * 6),
-        "latency should be roughly as configured, not wildly larger; took {:?}", elapsed);
+        LATENCY_MS,
+        elapsed
+    );
+    assert!(
+        elapsed < Duration::from_millis(LATENCY_MS * 6),
+        "latency should be roughly as configured, not wildly larger; took {:?}",
+        elapsed
+    );
 
     server.shutdown().await.unwrap();
 }
@@ -178,7 +203,11 @@ async fn configured_latency_is_actually_applied() {
 /// single request past a timeout without restarting the server.
 #[tokio::test]
 async fn latency_header_override_is_applied() {
-    let server = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
+    let server = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
     let url = format!("{}/v1/chat/completions", server.base_url());
 
     let start = Instant::now();
@@ -192,8 +221,11 @@ async fn latency_header_override_is_applied() {
     let elapsed = start.elapsed();
 
     assert_eq!(r.status(), 200);
-    assert!(elapsed >= Duration::from_millis(250),
-        "x-vidai-latency must delay this request; took {:?}", elapsed);
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "x-vidai-latency must delay this request; took {:?}",
+        elapsed
+    );
 
     server.shutdown().await.unwrap();
 }
@@ -202,7 +234,11 @@ async fn latency_header_override_is_applied() {
 /// endpoints in one pass. All must stay healthy together.
 #[tokio::test]
 async fn all_soak_endpoints_respond_correctly() {
-    let server = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
+    let server = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
     let client = reqwest::Client::new();
     let base = server.base_url();
 
@@ -210,7 +246,12 @@ async fn all_soak_endpoints_respond_correctly() {
     let r: serde_json::Value = client
         .post(format!("{base}/v1/chat/completions"))
         .json(&chat_body())
-        .send().await.unwrap().json().await.unwrap();
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(r["object"], "chat.completion");
 
     // Anthropic Messages
@@ -221,7 +262,12 @@ async fn all_soak_endpoints_respond_correctly() {
             "max_tokens": 64,
             "messages": [{"role": "user", "content": "ping"}]
         }))
-        .send().await.unwrap().json().await.unwrap();
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(r["type"], "message");
 
     // OpenAI Responses
@@ -231,7 +277,12 @@ async fn all_soak_endpoints_respond_correctly() {
             "model": "gpt-4o-mini",
             "input": [{"role": "user", "content": "ping"}]
         }))
-        .send().await.unwrap().json().await.unwrap();
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(r["object"], "response");
 
     server.shutdown().await.unwrap();
@@ -242,7 +293,11 @@ async fn all_soak_endpoints_respond_correctly() {
 /// per response.
 #[tokio::test]
 async fn streaming_framing_holds_across_repeated_requests() {
-    let server = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
+    let server = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
     let url = format!("{}/v1/chat/completions", server.base_url());
     let client = reqwest::Client::new();
 
@@ -254,13 +309,28 @@ async fn streaming_framing_holds_across_repeated_requests() {
                 "stream": true,
                 "messages": [{"role": "user", "content": "ping"}]
             }))
-            .send().await.unwrap()
-            .text().await.unwrap();
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
 
-        assert!(body.contains("data: "), "iteration {}: SSE frames expected", i);
-        assert!(body.contains("[DONE]"), "iteration {}: stream must terminate with [DONE]", i);
-        assert!(!body.contains("[[object]]"),
-            "iteration {}: no stringified structured chunk may leak into the stream", i);
+        assert!(
+            body.contains("data: "),
+            "iteration {}: SSE frames expected",
+            i
+        );
+        assert!(
+            body.contains("[DONE]"),
+            "iteration {}: stream must terminate with [DONE]",
+            i
+        );
+        assert!(
+            !body.contains("[[object]]"),
+            "iteration {}: no stringified structured chunk may leak into the stream",
+            i
+        );
     }
 
     server.shutdown().await.unwrap();
@@ -270,7 +340,11 @@ async fn streaming_framing_holds_across_repeated_requests() {
 /// still answers a fresh request correctly.
 #[tokio::test]
 async fn server_remains_correct_after_sustained_traffic() {
-    let server = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
+    let server = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
     let url = format!("{}/v1/chat/completions", server.base_url());
     let client = reqwest::Client::new();
 
@@ -281,8 +355,14 @@ async fn server_remains_correct_after_sustained_traffic() {
 
     // The response after the load must be as correct as the first one.
     let j: serde_json::Value = client
-        .post(&url).json(&chat_body()).send().await.unwrap()
-        .json().await.unwrap();
+        .post(&url)
+        .json(&chat_body())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(j["object"], "chat.completion");
     assert!(j["choices"][0]["message"]["content"].is_string());
     assert_eq!(j["choices"][0]["finish_reason"], "stop");

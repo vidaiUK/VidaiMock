@@ -23,11 +23,17 @@ use serde_json::{json, Value};
 use vidaimock::MockServer;
 
 async fn server() -> MockServer {
-    MockServer::builder().bind("127.0.0.1:0").start().await.unwrap()
+    MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap()
 }
 
 async fn post(s: &MockServer, path: &str, body: Value, headers: &[(&str, &str)]) -> Value {
-    let mut req = reqwest::Client::new().post(format!("{}{}", s.base_url(), path)).json(&body);
+    let mut req = reqwest::Client::new()
+        .post(format!("{}{}", s.base_url(), path))
+        .json(&body);
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
@@ -37,7 +43,9 @@ async fn post(s: &MockServer, path: &str, body: Value, headers: &[(&str, &str)])
 }
 
 async fn post_text(s: &MockServer, path: &str, body: Value, headers: &[(&str, &str)]) -> String {
-    let mut req = reqwest::Client::new().post(format!("{}{}", s.base_url(), path)).json(&body);
+    let mut req = reqwest::Client::new()
+        .post(format!("{}{}", s.base_url(), path))
+        .json(&body);
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
@@ -49,8 +57,13 @@ const CACHE_HIT: &str = "input=22740,output=12,cached=22515,reasoning=41";
 #[tokio::test]
 async fn openai_chat_usage_override() {
     let s = server().await;
-    let v = post(&s, "/v1/chat/completions", json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}),
-        &[("X-Vidai-Usage", CACHE_HIT)]).await;
+    let v = post(
+        &s,
+        "/v1/chat/completions",
+        json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}),
+        &[("X-Vidai-Usage", CACHE_HIT)],
+    )
+    .await;
     let u = &v["usage"];
     assert_eq!(u["prompt_tokens"], 22740);
     assert_eq!(u["prompt_tokens_details"]["cached_tokens"], 22515);
@@ -66,8 +79,13 @@ async fn openai_stream_usage_chunk_override() {
     let wire = post_text(&s, "/v1/chat/completions",
         json!({"model": "gpt-4o", "stream": true, "stream_options": {"include_usage": true}, "messages": [{"role": "user", "content": "hi"}]}),
         &[("X-Vidai-Usage", "input=100,output=20,cached=64")]).await;
-    let usage = wire.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]")
-        .map(|d| serde_json::from_str::<Value>(d).unwrap()).find(|e| e["usage"].is_object()).expect("usage chunk");
+    let usage = wire
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .map(|d| serde_json::from_str::<Value>(d).unwrap())
+        .find(|e| e["usage"].is_object())
+        .expect("usage chunk");
     assert_eq!(usage["usage"]["prompt_tokens"], 100);
     assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 64);
     assert_eq!(usage["usage"]["total_tokens"], 120);
@@ -76,7 +94,16 @@ async fn openai_stream_usage_chunk_override() {
 #[tokio::test]
 async fn responses_usage_override() {
     let s = server().await;
-    let v = post(&s, "/v1/responses", json!({"model": "gpt-4o-mini", "input": "hi"}), &[("X-Vidai-Usage", "input=500,output=30,cached=256,reasoning=10")]).await;
+    let v = post(
+        &s,
+        "/v1/responses",
+        json!({"model": "gpt-4o-mini", "input": "hi"}),
+        &[(
+            "X-Vidai-Usage",
+            "input=500,output=30,cached=256,reasoning=10",
+        )],
+    )
+    .await;
     let u = &v["usage"];
     assert_eq!(u["input_tokens"], 500);
     assert_eq!(u["input_tokens_details"]["cached_tokens"], 256);
@@ -89,10 +116,16 @@ async fn responses_usage_override() {
 async fn anthropic_usage_override_message_and_stream() {
     let s = server().await;
     let body = json!({"model": "claude-sonnet-4-5", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]});
-    let h = [("X-Vidai-Usage", "input=12,output=40,cached=9000,cache_write=1200")];
+    let h = [(
+        "X-Vidai-Usage",
+        "input=12,output=40,cached=9000,cache_write=1200",
+    )];
     let v = post(&s, "/v1/messages", body.clone(), &h).await;
     let u = &v["usage"];
-    assert_eq!(u["input_tokens"], 12, "Anthropic input excludes cache reads/writes");
+    assert_eq!(
+        u["input_tokens"], 12,
+        "Anthropic input excludes cache reads/writes"
+    );
     assert_eq!(u["cache_read_input_tokens"], 9000);
     assert_eq!(u["cache_creation_input_tokens"], 1200);
     assert_eq!(u["cache_creation"]["ephemeral_5m_input_tokens"], 1200);
@@ -101,10 +134,20 @@ async fn anthropic_usage_override_message_and_stream() {
     let mut stream = body;
     stream["stream"] = json!(true);
     let wire = post_text(&s, "/v1/messages", stream, &h).await;
-    let events: Vec<Value> = wire.lines().filter_map(|l| l.strip_prefix("data: ")).map(|d| serde_json::from_str(d).unwrap()).collect();
-    let start = events.iter().find(|e| e["type"] == "message_start").unwrap();
+    let events: Vec<Value> = wire
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect();
+    let start = events
+        .iter()
+        .find(|e| e["type"] == "message_start")
+        .unwrap();
     assert_eq!(start["message"]["usage"]["cache_read_input_tokens"], 9000);
-    let delta = events.iter().find(|e| e["type"] == "message_delta").unwrap();
+    let delta = events
+        .iter()
+        .find(|e| e["type"] == "message_delta")
+        .unwrap();
     assert_eq!(delta["usage"]["output_tokens"], 40);
     assert_eq!(delta["usage"]["cache_creation_input_tokens"], 1200);
 }
@@ -112,8 +155,13 @@ async fn anthropic_usage_override_message_and_stream() {
 #[tokio::test]
 async fn gemini_usage_override_with_cache_and_thinking() {
     let s = server().await;
-    let v = post(&s, "/v1beta/models/gemini-2.5-flash-lite:generateContent",
-        json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}), &[("X-Vidai-Usage", CACHE_HIT)]).await;
+    let v = post(
+        &s,
+        "/v1beta/models/gemini-2.5-flash-lite:generateContent",
+        json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
+        &[("X-Vidai-Usage", CACHE_HIT)],
+    )
+    .await;
     let u = &v["usageMetadata"];
     assert_eq!(u["promptTokenCount"], 22740);
     assert_eq!(u["candidatesTokenCount"], 12);
@@ -123,7 +171,13 @@ async fn gemini_usage_override_with_cache_and_thinking() {
     assert_eq!(u["totalTokenCount"], 22793, "Gemini total adds thoughts");
 
     // Without the header the defaults are unchanged.
-    let v = post(&s, "/v1beta/models/gemini-2.5-flash:generateContent", json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}), &[]).await;
+    let v = post(
+        &s,
+        "/v1beta/models/gemini-2.5-flash:generateContent",
+        json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
+        &[],
+    )
+    .await;
     assert_eq!(v["usageMetadata"]["totalTokenCount"], 40);
     assert!(v["usageMetadata"].get("cachedContentTokenCount").is_none());
 }
@@ -146,7 +200,14 @@ async fn output_tokens_header_scales_text_and_usage() {
     let v = post(&s, "/v1beta/models/gemini-2.5-flash:generateContent",
         json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "generationConfig": {"maxOutputTokens": 25}}),
         &[("X-Vidai-Output-Tokens", "max")]).await;
-    assert_eq!(v["candidates"][0]["content"]["parts"][0]["text"].as_str().unwrap().split_whitespace().count(), 25);
+    assert_eq!(
+        v["candidates"][0]["content"]["parts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .split_whitespace()
+            .count(),
+        25
+    );
     assert_eq!(v["usageMetadata"]["candidatesTokenCount"], 25);
 }
 
@@ -154,7 +215,13 @@ async fn output_tokens_header_scales_text_and_usage() {
 #[tokio::test]
 async fn echoed_prompt_is_escaped() {
     let s = server().await;
-    let v = post(&s, "/openai/deployments/d/chat/completions?api-version=1", json!({"messages": [{"role": "user", "content": "say \"hi\""}]}), &[]).await;
+    let v = post(
+        &s,
+        "/openai/deployments/d/chat/completions?api-version=1",
+        json!({"messages": [{"role": "user", "content": "say \"hi\""}]}),
+        &[],
+    )
+    .await;
     assert_eq!(v["choices"][0]["message"]["content"], "say \"hi\"");
 }
 
@@ -165,13 +232,28 @@ async fn body_limit_default_and_configured() {
     let body = json!({"model": "gpt-4o", "messages": [{"role": "user", "content": big}]});
 
     let s = server().await;
-    let r = reqwest::Client::new().post(format!("{}/v1/chat/completions", s.base_url())).json(&body).send().await.unwrap();
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", s.base_url()))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 200, "5 MiB fits the 32 MiB default");
 
-    let small = MockServer::builder().bind("127.0.0.1:0").max_body_mb(1).start().await.unwrap();
+    let small = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .max_body_mb(1)
+        .start()
+        .await
+        .unwrap();
     // The server answers 413 and closes; a client still uploading may see the
     // reset before the status. Either way the request must not succeed.
-    match reqwest::Client::new().post(format!("{}/v1/chat/completions", small.base_url())).json(&body).send().await {
+    match reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", small.base_url()))
+        .json(&body)
+        .send()
+        .await
+    {
         Ok(r) => assert_eq!(r.status(), 413),
         Err(e) => assert!(!e.is_status() && !e.is_decode(), "unexpected error: {e}"),
     }
