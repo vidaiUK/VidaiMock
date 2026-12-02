@@ -17,16 +17,16 @@
  * VidaiMock: High-performance LLM API Mock Server.
  */
 
+use glob::glob;
+use rand::Rng; // For random functions
+use regex::Regex;
+use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::fs;
-use glob::glob;
-use regex::Regex;
 use tera::Tera;
-use rand::Rng; // For random functions
-use rust_embed::RustEmbed;
 
 #[derive(RustEmbed)]
 #[folder = "config/"]
@@ -175,37 +175,55 @@ impl ProviderRegistry {
         // 1. Load Templates
         // Setup Tera with all templates (embedded + disk)
         let mut tera = Tera::default();
-        
+
         // Disable autoescape for JSON generation
         tera.autoescape_on(vec![]);
 
         // Register custom functions
-        tera.register_function("uuid", |_args: &HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
-            Ok(tera::Value::String(uuid::Uuid::new_v4().to_string()))
-        });
+        tera.register_function(
+            "uuid",
+            |_args: &HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
+                Ok(tera::Value::String(uuid::Uuid::new_v4().to_string()))
+            },
+        );
 
-        tera.register_function("timestamp", |_args: &HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
-             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-             Ok(tera::Value::Number(serde_json::Number::from(now)))
-        });
+        tera.register_function(
+            "timestamp",
+            |_args: &HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                Ok(tera::Value::Number(serde_json::Number::from(now)))
+            },
+        );
 
-        tera.register_function("iso_timestamp", |_args: &HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
-             Ok(tera::Value::String(chrono::Utc::now().to_rfc3339()))
-        });
+        tera.register_function(
+            "iso_timestamp",
+            |_args: &HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
+                Ok(tera::Value::String(chrono::Utc::now().to_rfc3339()))
+            },
+        );
 
-        tera.register_function("random_int", |args: &HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
-             let min = args.get("min").and_then(|v| v.as_i64()).unwrap_or(0);
-             let max = args.get("max").and_then(|v| v.as_i64()).unwrap_or(100);
-             let val = rand::rng().random_range(min..=max);
-             Ok(tera::Value::Number(serde_json::Number::from(val)))
-        });
-        
-        tera.register_function("random_float", |args: &HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
-             let min = args.get("min").and_then(|v| v.as_f64()).unwrap_or(0.0);
-             let max = args.get("max").and_then(|v| v.as_f64()).unwrap_or(1.0);
-             let val = rand::rng().random_range(min..=max);
-             Ok(tera::Value::from(val))
-        });
+        tera.register_function(
+            "random_int",
+            |args: &HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
+                let min = args.get("min").and_then(|v| v.as_i64()).unwrap_or(0);
+                let max = args.get("max").and_then(|v| v.as_i64()).unwrap_or(100);
+                let val = rand::rng().random_range(min..=max);
+                Ok(tera::Value::Number(serde_json::Number::from(val)))
+            },
+        );
+
+        tera.register_function(
+            "random_float",
+            |args: &HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
+                let min = args.get("min").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let max = args.get("max").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                let val = rand::rng().random_range(min..=max);
+                Ok(tera::Value::from(val))
+            },
+        );
 
         // has_tool_result(messages=json.messages, provider="openai") -> bool
         //
@@ -227,73 +245,97 @@ impl ProviderRegistry {
         //
         // Returns false (not an error) on missing/null/malformed inputs so
         // template logic stays branchable without defensive filters.
-        tera.register_function("has_tool_result", |args: &HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
-            let messages = match args.get("messages") {
-                Some(tera::Value::Array(a)) => a,
-                _ => return Ok(tera::Value::Bool(false)),
-            };
-            let provider = args.get("provider").and_then(|v| v.as_str()).unwrap_or("openai");
+        tera.register_function(
+            "has_tool_result",
+            |args: &HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
+                let messages = match args.get("messages") {
+                    Some(tera::Value::Array(a)) => a,
+                    _ => return Ok(tera::Value::Bool(false)),
+                };
+                let provider = args
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("openai");
 
-            let found = messages.iter().any(|msg| match provider {
-                "openai" => {
-                    // tool-role message anywhere signals a prior tool_call was answered.
-                    msg.get("role").and_then(|r| r.as_str()) == Some("tool")
-                }
-                "anthropic" => {
-                    // user message carrying a tool_result content block.
-                    let is_user = msg.get("role").and_then(|r| r.as_str()) == Some("user");
-                    let has_block = msg.get("content")
-                        .and_then(|c| c.as_array())
-                        .map(|blocks| blocks.iter().any(|b| {
-                            b.get("type").and_then(|t| t.as_str()) == Some("tool_result")
-                        }))
-                        .unwrap_or(false);
-                    is_user && has_block
-                }
-                "gemini" => {
-                    // user content whose parts array includes a functionResponse.
-                    let is_user = msg.get("role").and_then(|r| r.as_str()) == Some("user");
-                    let has_fr = msg.get("parts")
-                        .and_then(|p| p.as_array())
-                        .map(|parts| parts.iter().any(|p| p.get("functionResponse").is_some()))
-                        .unwrap_or(false);
-                    is_user && has_fr
-                }
-                _ => false,
-            });
+                let found = messages.iter().any(|msg| match provider {
+                    "openai" => {
+                        // tool-role message anywhere signals a prior tool_call was answered.
+                        msg.get("role").and_then(|r| r.as_str()) == Some("tool")
+                    }
+                    "anthropic" => {
+                        // user message carrying a tool_result content block.
+                        let is_user = msg.get("role").and_then(|r| r.as_str()) == Some("user");
+                        let has_block = msg
+                            .get("content")
+                            .and_then(|c| c.as_array())
+                            .map(|blocks| {
+                                blocks.iter().any(|b| {
+                                    b.get("type").and_then(|t| t.as_str()) == Some("tool_result")
+                                })
+                            })
+                            .unwrap_or(false);
+                        is_user && has_block
+                    }
+                    "gemini" => {
+                        // user content whose parts array includes a functionResponse.
+                        let is_user = msg.get("role").and_then(|r| r.as_str()) == Some("user");
+                        let has_fr = msg
+                            .get("parts")
+                            .and_then(|p| p.as_array())
+                            .map(|parts| parts.iter().any(|p| p.get("functionResponse").is_some()))
+                            .unwrap_or(false);
+                        is_user && has_fr
+                    }
+                    _ => false,
+                });
 
-            Ok(tera::Value::Bool(found))
-        });
+                Ok(tera::Value::Bool(found))
+            },
+        );
 
-        let pick_filter = |value: &tera::Value, args: &HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
-             let key = args.get("key").and_then(|v| v.as_str())
-                 .or_else(|| args.get("0").and_then(|v| v.as_str()))
-                 .ok_or_else(|| tera::Error::msg("Filter 'get' or 'pick' requires a 'key' argument"))?;
-             match value {
-                 tera::Value::Object(map) => {
-                     Ok(map.get(key).cloned().unwrap_or(tera::Value::Null))
-                 },
-                 _ => Ok(tera::Value::Null)
-             }
+        let pick_filter = |value: &tera::Value,
+                           args: &HashMap<String, tera::Value>|
+         -> tera::Result<tera::Value> {
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .or_else(|| args.get("0").and_then(|v| v.as_str()))
+                .ok_or_else(|| {
+                    tera::Error::msg("Filter 'get' or 'pick' requires a 'key' argument")
+                })?;
+            match value {
+                tera::Value::Object(map) => Ok(map.get(key).cloned().unwrap_or(tera::Value::Null)),
+                _ => Ok(tera::Value::Null),
+            }
         };
 
         tera.register_filter("pick", pick_filter);
         tera.register_filter("get", pick_filter);
-        
-        tera.register_filter("minify", |value: &tera::Value, _args: &HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
-            match value {
-                tera::Value::String(s) => {
-                    // Simple minification: parse as JSON and re-serialize to compact string
-                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(s) {
-                        Ok(tera::Value::String(serde_json::to_string(&json).unwrap()))
-                    } else {
-                        // Fallback to basic whitespace removal if not valid JSON
-                        Ok(tera::Value::String(s.lines().map(|line| line.trim()).collect::<Vec<_>>().join("")))
+
+        tera.register_filter(
+            "minify",
+            |value: &tera::Value,
+             _args: &HashMap<String, tera::Value>|
+             -> tera::Result<tera::Value> {
+                match value {
+                    tera::Value::String(s) => {
+                        // Simple minification: parse as JSON and re-serialize to compact string
+                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(s) {
+                            Ok(tera::Value::String(serde_json::to_string(&json).unwrap()))
+                        } else {
+                            // Fallback to basic whitespace removal if not valid JSON
+                            Ok(tera::Value::String(
+                                s.lines()
+                                    .map(|line| line.trim())
+                                    .collect::<Vec<_>>()
+                                    .join(""),
+                            ))
+                        }
                     }
-                },
-                _ => Ok(value.clone())
-            }
-        });
+                    _ => Ok(value.clone()),
+                }
+            },
+        );
 
         // a. Collect all templates (embedded first, then disk for overrides)
         let mut template_map = HashMap::new();
@@ -318,11 +360,11 @@ impl ProviderRegistry {
             for entry in entries {
                 if let Ok(path) = entry {
                     if path.is_file() {
-                         let content = fs::read_to_string(&path)?;
-                         let rel_path = path.strip_prefix(config_dir.join("templates/"))?;
-                         let name = rel_path.to_str().ok_or("Invalid path")?.to_string();
-                         template_map.insert(name.clone(), content);
-                         tracing::debug!("Found disk template override: {}", name);
+                        let content = fs::read_to_string(&path)?;
+                        let rel_path = path.strip_prefix(config_dir.join("templates/"))?;
+                        let name = rel_path.to_str().ok_or("Invalid path")?.to_string();
+                        template_map.insert(name.clone(), content);
+                        tracing::debug!("Found disk template override: {}", name);
                     }
                 }
             }
@@ -334,15 +376,27 @@ impl ProviderRegistry {
             for file in Asset::iter() {
                 if file.starts_with("scenarios/") {
                     if let Some(content) = Asset::get(&file) {
-                        template_map.insert(file.to_string(), std::str::from_utf8(content.data.as_ref())?.to_string());
+                        template_map.insert(
+                            file.to_string(),
+                            std::str::from_utf8(content.data.as_ref())?.to_string(),
+                        );
                     }
                 }
             }
         }
         let scenarios_root = config_dir.join("scenarios");
-        if let Ok(entries) = glob(scenarios_root.join("**/*").to_str().ok_or("Invalid scenario path")?) {
+        if let Ok(entries) = glob(
+            scenarios_root
+                .join("**/*")
+                .to_str()
+                .ok_or("Invalid scenario path")?,
+        ) {
             for path in entries.flatten().filter(|p| p.is_file()) {
-                let rel = path.strip_prefix(&scenarios_root)?.to_str().ok_or("Invalid path")?.replace('\\', "/");
+                let rel = path
+                    .strip_prefix(&scenarios_root)?
+                    .to_str()
+                    .ok_or("Invalid path")?
+                    .replace('\\', "/");
                 template_map.insert(format!("scenarios/{rel}"), fs::read_to_string(&path)?);
             }
         }
@@ -356,11 +410,11 @@ impl ProviderRegistry {
         for (name, content) in templates {
             // Register with the relative name (e.g., openai/chat.json.j2)
             if let Err(e) = tera.add_raw_template(&name, &content) {
-                 tracing::error!("Failed to parse template '{}': {:?}", name, e);
+                tracing::error!("Failed to parse template '{}': {:?}", name, e);
             } else {
-                 tracing::debug!("Registered template: {}", name);
+                tracing::debug!("Registered template: {}", name);
             }
-            
+
             // Also register with config/templates/ prefix for compatibility with some provider configs
             let full_name = format!("config/templates/{}", name);
             if let Err(_) = tera.add_raw_template(&full_name, &content) {
@@ -371,7 +425,7 @@ impl ProviderRegistry {
         // 2. Load Providers
         // a. Load embedded and disk providers with shadowing
         let mut loaded_provider_names = std::collections::HashSet::new();
-        
+
         // 2. Load providers into a temporary list for sorting
         let mut all_configs = Vec::new();
 
@@ -383,11 +437,22 @@ impl ProviderRegistry {
                         let content = fs::read_to_string(&path)?;
                         match serde_yaml::from_str::<ProviderConfig>(&content) {
                             Ok(config) => {
-                                tracing::debug!("Discovered disk provider: {} ({})", config.name, path.display());
+                                tracing::debug!(
+                                    "Discovered disk provider: {} ({})",
+                                    config.name,
+                                    path.display()
+                                );
                                 all_configs.push(config);
-                                loaded_provider_names.insert(format!("providers/{}", path.file_name().unwrap().to_str().unwrap()));
+                                loaded_provider_names.insert(format!(
+                                    "providers/{}",
+                                    path.file_name().unwrap().to_str().unwrap()
+                                ));
                             }
-                            Err(e) => tracing::error!("Skipping provider {}: invalid YAML: {}", path.display(), e),
+                            Err(e) => tracing::error!(
+                                "Skipping provider {}: invalid YAML: {}",
+                                path.display(),
+                                e
+                            ),
                         }
                     }
                 }
@@ -397,7 +462,10 @@ impl ProviderRegistry {
         // 2. Load embedded providers that were NOT on disk (skipped when isolated)
         if !isolated {
             for file in Asset::iter() {
-                if file.starts_with("providers/") && file.ends_with(".yaml") && !loaded_provider_names.contains(file.as_ref()) {
+                if file.starts_with("providers/")
+                    && file.ends_with(".yaml")
+                    && !loaded_provider_names.contains(file.as_ref())
+                {
                     if let Some(content) = Asset::get(&file) {
                         let config_str = std::str::from_utf8(content.data.as_ref())?;
                         match serde_yaml::from_str::<ProviderConfig>(config_str) {
@@ -405,7 +473,11 @@ impl ProviderRegistry {
                                 tracing::debug!("Discovered embedded provider: {}", config.name);
                                 all_configs.push(config);
                             }
-                            Err(e) => tracing::error!("Skipping embedded provider {}: invalid YAML: {}", file, e),
+                            Err(e) => tracing::error!(
+                                "Skipping embedded provider {}: invalid YAML: {}",
+                                file,
+                                e
+                            ),
                         }
                     }
                 }
@@ -424,7 +496,11 @@ impl ProviderRegistry {
             // and are parsed once instead of on every render.
             for s in config.inline_templates() {
                 if let Err(e) = tera.add_raw_template(&inline_template_name(s), s) {
-                    tracing::warn!("Provider '{}': inline template does not compile: {}", config.name, e);
+                    tracing::warn!(
+                        "Provider '{}': inline template does not compile: {}",
+                        config.name,
+                        e
+                    );
                 }
             }
             let regex = Regex::new(&config.matcher)?;
@@ -432,7 +508,11 @@ impl ProviderRegistry {
             self.providers.push(config);
         }
 
-        let mode_label = if isolated { "Disk only — embedded defaults disabled" } else { "Disk + Embedded" };
+        let mode_label = if isolated {
+            "Disk only — embedded defaults disabled"
+        } else {
+            "Disk + Embedded"
+        };
         if self.providers.is_empty() {
             if isolated {
                 // Isolated mode + empty result is almost always a config mistake
@@ -449,9 +529,13 @@ impl ProviderRegistry {
                 );
             }
         } else {
-            tracing::info!("Registered {} providers ({})", self.providers.len(), mode_label);
+            tracing::info!(
+                "Registered {} providers ({})",
+                self.providers.len(),
+                mode_label
+            );
         }
-        
+
         self.tera = Arc::new(tera);
         Ok(())
     }
@@ -472,7 +556,10 @@ impl ProviderRegistry {
         None
     }
 
-    pub fn add_provider(&mut self, config: ProviderConfig) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn add_provider(
+        &mut self,
+        config: ProviderConfig,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let regex = Regex::new(&config.matcher)?;
         self.compiled_matchers.push((regex, self.providers.len()));
         self.providers.push(config);
@@ -509,7 +596,10 @@ impl ProviderConfig {
         if let Some(stream) = &self.stream {
             out.extend(stream.format.as_deref());
             if let Some(lc) = &stream.lifecycle {
-                for ev in [&lc.on_start, &lc.on_chunk, &lc.on_stop].into_iter().flatten() {
+                for ev in [&lc.on_start, &lc.on_chunk, &lc.on_stop]
+                    .into_iter()
+                    .flatten()
+                {
                     out.extend(ev.template_body.as_deref());
                 }
             }
@@ -545,8 +635,10 @@ mod tests {
     fn test_embedded_assets_load() {
         let mut registry = ProviderRegistry::new();
         // Load from a non-existent directory to ensure it only loads embedded
-        registry.load_from_dir(&PathBuf::from("non_existent_dir")).unwrap();
-        
+        registry
+            .load_from_dir(&PathBuf::from("non_existent_dir"))
+            .unwrap();
+
         // Check if openai provider is in the list by name
         let has_openai = registry.providers.iter().any(|p| p.name == "openai");
         assert!(has_openai, "Embedded 'openai' provider should be loaded");
@@ -555,12 +647,14 @@ mod tests {
     #[test]
     fn test_disk_shadowing() {
         // Use a unique subdir for this test to avoid conflicts
-        let temp_base = std::env::current_dir().unwrap().join("target/test_shadowing_unique");
+        let temp_base = std::env::current_dir()
+            .unwrap()
+            .join("target/test_shadowing_unique");
         if temp_base.exists() {
             fs::remove_dir_all(&temp_base).unwrap();
         }
         fs::create_dir_all(temp_base.join("providers")).unwrap();
-        
+
         // We shadow openai.yaml
         let custom_provider = r#"
 name: "custom-openai"
@@ -580,7 +674,10 @@ response_template: "openai/chat.json.j2"
 
         // ALSO check that the embedded "openai" provider is NOT loaded because it was shadowed by filename
         let embedded_openai = registry.providers.iter().find(|p| p.name == "openai");
-        assert!(embedded_openai.is_none(), "Shadowed embedded provider should NOT be loaded");
+        assert!(
+            embedded_openai.is_none(),
+            "Shadowed embedded provider should NOT be loaded"
+        );
 
         // Clean up
         fs::remove_dir_all(temp_base).unwrap();
@@ -595,7 +692,9 @@ response_template: "openai/chat.json.j2"
     // ─────────────────────────────────────────────────────────────────────
 
     fn fresh_temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::current_dir().unwrap().join(format!("target/{}", name));
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/{}", name));
         if dir.exists() {
             fs::remove_dir_all(&dir).unwrap();
         }
@@ -616,19 +715,31 @@ response_body: "{\"ok\":true}"
         fs::write(temp_base.join("providers/lonely.yaml"), only_provider).unwrap();
 
         let mut registry = ProviderRegistry::new();
-        registry.load_from_dir_with_options(&temp_base, true).unwrap();
+        registry
+            .load_from_dir_with_options(&temp_base, true)
+            .unwrap();
 
-        assert_eq!(registry.providers.len(), 1,
+        assert_eq!(
+            registry.providers.len(),
+            1,
             "isolated mode must load exactly the one disk provider, got {}",
-            registry.providers.len());
+            registry.providers.len()
+        );
         assert_eq!(registry.providers[0].name, "lonely-tenant");
 
         // None of the bundled providers should be present.
-        for bundled_name in &["openai", "anthropic", "gemini", "openai-responses",
-                              "openai-moderations", "error-simulator"] {
+        for bundled_name in &[
+            "openai",
+            "anthropic",
+            "gemini",
+            "openai-responses",
+            "openai-moderations",
+            "error-simulator",
+        ] {
             assert!(
                 !registry.providers.iter().any(|p| p.name == *bundled_name),
-                "isolated mode must not load embedded provider '{}'", bundled_name
+                "isolated mode must not load embedded provider '{}'",
+                bundled_name
             );
         }
 
@@ -644,13 +755,20 @@ response_body: "{\"ok\":true}"
         // Note: providers/ exists but is empty.
 
         let mut registry = ProviderRegistry::new();
-        registry.load_from_dir_with_options(&temp_base, true).unwrap();
+        registry
+            .load_from_dir_with_options(&temp_base, true)
+            .unwrap();
 
-        assert_eq!(registry.providers.len(), 0,
+        assert_eq!(
+            registry.providers.len(),
+            0,
             "isolated + empty dir must load zero providers (got {})",
-            registry.providers.len());
-        assert!(registry.find_provider("/v1/chat/completions").is_none(),
-            "no provider should match any path");
+            registry.providers.len()
+        );
+        assert!(
+            registry.find_provider("/v1/chat/completions").is_none(),
+            "no provider should match any path"
+        );
 
         fs::remove_dir_all(temp_base).unwrap();
     }
@@ -668,10 +786,16 @@ name: "borrows-bundled"
 matcher: "^/borrows$"
 response_template: "openai/chat.json.j2"
 "#;
-        fs::write(temp_base.join("providers/borrows.yaml"), provider_referencing_bundled).unwrap();
+        fs::write(
+            temp_base.join("providers/borrows.yaml"),
+            provider_referencing_bundled,
+        )
+        .unwrap();
 
         let mut registry = ProviderRegistry::new();
-        registry.load_from_dir_with_options(&temp_base, true).unwrap();
+        registry
+            .load_from_dir_with_options(&temp_base, true)
+            .unwrap();
 
         // Provider loaded correctly...
         assert_eq!(registry.providers.len(), 1);
@@ -679,9 +803,12 @@ response_template: "openai/chat.json.j2"
         let mut ctx = tera::Context::new();
         ctx.insert("model", &"test");
         let render = registry.tera.render("openai/chat.json.j2", &ctx);
-        assert!(render.is_err(),
+        assert!(
+            render.is_err(),
             "isolated mode must not load embedded templates; \
-             render of bundled path should fail. Got: {:?}", render);
+             render of bundled path should fail. Got: {:?}",
+            render
+        );
 
         fs::remove_dir_all(temp_base).unwrap();
     }
@@ -692,14 +819,21 @@ response_template: "openai/chat.json.j2"
     fn test_default_mode_still_loads_embedded() {
         let mut registry = ProviderRegistry::new();
         // Use a non-existent dir so only embedded contributes.
-        registry.load_from_dir_with_options(&PathBuf::from("non_existent_dir_default_check"), false).unwrap();
+        registry
+            .load_from_dir_with_options(&PathBuf::from("non_existent_dir_default_check"), false)
+            .unwrap();
 
-        assert!(registry.providers.len() >= 15,
-            "default mode should load ~20 embedded providers; got {}", registry.providers.len());
+        assert!(
+            registry.providers.len() >= 15,
+            "default mode should load ~20 embedded providers; got {}",
+            registry.providers.len()
+        );
         let has_openai = registry.providers.iter().any(|p| p.name == "openai");
         let has_anthropic = registry.providers.iter().any(|p| p.name == "anthropic");
-        assert!(has_openai && has_anthropic,
-            "default mode must include flagship embedded providers");
+        assert!(
+            has_openai && has_anthropic,
+            "default mode must include flagship embedded providers"
+        );
 
         // Bundled template should be in Tera.
         let mut ctx = tera::Context::new();
@@ -707,8 +841,10 @@ response_template: "openai/chat.json.j2"
         ctx.insert("json", &serde_json::json!({}));
         ctx.insert("usage_override", &serde_json::json!({})); // always set by Replacer::build_context
         let render = registry.tera.render("openai/chat.json.j2", &ctx);
-        assert!(render.is_ok(),
-            "default mode must register embedded templates");
+        assert!(
+            render.is_ok(),
+            "default mode must register embedded templates"
+        );
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -731,7 +867,9 @@ response_template: "openai/chat.json.j2"
     /// these tests don't depend on the bundled provider templates loading.
     fn test_tera_with_helper() -> Tera {
         let mut registry = ProviderRegistry::new();
-        registry.load_from_dir(&PathBuf::from("non_existent_dir_for_helper_tests")).unwrap();
+        registry
+            .load_from_dir(&PathBuf::from("non_existent_dir_for_helper_tests"))
+            .unwrap();
         (*registry.tera).clone()
     }
 
@@ -744,8 +882,11 @@ response_template: "openai/chat.json.j2"
         // one_off uses a fresh Tera instance without our registered helpers,
         // so we add the template to our pre-built instance and render from it.
         let mut tera = test_tera_with_helper();
-        tera.add_raw_template("__helper_test__",
-            r#"{{ has_tool_result(messages=messages, provider=provider_name) }}"#).unwrap();
+        tera.add_raw_template(
+            "__helper_test__",
+            r#"{{ has_tool_result(messages=messages, provider=provider_name) }}"#,
+        )
+        .unwrap();
         tera.render("__helper_test__", &ctx)
             .unwrap_or_else(|e| panic!("render failed: {e}"))
     }
@@ -891,9 +1032,13 @@ response_template: "openai/chat.json.j2"
         ctx.insert("messages", &serde_json::Value::Null);
         ctx.insert("provider_name", &"openai");
         let mut tera = test_tera_with_helper();
-        tera.add_raw_template("__null_msgs_test__",
-            "{{ has_tool_result(messages=messages, provider=provider_name) }}").unwrap();
-        let rendered = tera.render("__null_msgs_test__", &ctx)
+        tera.add_raw_template(
+            "__null_msgs_test__",
+            "{{ has_tool_result(messages=messages, provider=provider_name) }}",
+        )
+        .unwrap();
+        let rendered = tera
+            .render("__null_msgs_test__", &ctx)
             .unwrap_or_else(|e| panic!("should not error on null input: {e}"));
         assert_eq!(rendered, "false");
     }
@@ -902,12 +1047,7 @@ response_template: "openai/chat.json.j2"
     fn test_has_tool_result_handles_malformed_messages() {
         // Each element is something other than an object — helper must
         // tolerate without panicking and return false.
-        let msgs = serde_json::json!([
-            "string element",
-            42,
-            null,
-            ["nested", "array"]
-        ]);
+        let msgs = serde_json::json!(["string element", 42, null, ["nested", "array"]]);
         assert_eq!(eval_helper(&msgs, "openai"), "false");
     }
 
@@ -951,10 +1091,16 @@ response_template: "openai/chat.json.j2"
     fn test_has_tool_result_defaults_to_openai_when_provider_omitted() {
         // If the template author omits `provider=...`, default to openai.
         let mut ctx = tera::Context::new();
-        ctx.insert("messages", &serde_json::json!([{"role": "tool", "content": "x"}]));
+        ctx.insert(
+            "messages",
+            &serde_json::json!([{"role": "tool", "content": "x"}]),
+        );
         let mut tera = test_tera_with_helper();
-        tera.add_raw_template("__default_provider_test__",
-            "{{ has_tool_result(messages=messages) }}").unwrap();
+        tera.add_raw_template(
+            "__default_provider_test__",
+            "{{ has_tool_result(messages=messages) }}",
+        )
+        .unwrap();
         let rendered = tera.render("__default_provider_test__", &ctx).unwrap();
         assert_eq!(rendered, "true");
     }

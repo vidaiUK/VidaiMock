@@ -46,8 +46,11 @@ async fn t02_starts_on_ephemeral_port() {
 
     let port = server.addr().port();
     assert_ne!(port, 0, "an ephemeral bind must resolve to a real port");
-    assert!(server.base_url().starts_with("http://127.0.0.1:"),
-        "base_url should reflect the bound address, got {}", server.base_url());
+    assert!(
+        server.base_url().starts_with("http://127.0.0.1:"),
+        "base_url should reflect the bound address, got {}",
+        server.base_url()
+    );
 
     server.shutdown().await.expect("shutdown should succeed");
 }
@@ -55,11 +58,19 @@ async fn t02_starts_on_ephemeral_port() {
 /// T-03: the advertised base_url must actually be reachable.
 #[tokio::test]
 async fn t03_base_url_is_reachable() {
-    let server = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
+    let server = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
 
     let (status, body) = get(&format!("{}/health", server.base_url())).await;
     assert_eq!(status, 200, "health check should return 200");
-    assert!(body.contains("ok"), "health body should report ok, got: {}", body);
+    assert!(
+        body.contains("ok"),
+        "health body should report ok, got: {}",
+        body
+    );
 
     server.shutdown().await.unwrap();
 }
@@ -68,7 +79,11 @@ async fn t03_base_url_is_reachable() {
 /// This proves the bundled providers and embedded templates load in-process.
 #[tokio::test]
 async fn t04_serves_bundled_provider_behaviour() {
-    let server = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
+    let server = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
 
     let resp = reqwest::Client::new()
         .post(format!("{}/v1/chat/completions", server.base_url()))
@@ -82,10 +97,16 @@ async fn t04_serves_bundled_provider_behaviour() {
 
     assert_eq!(resp.status().as_u16(), 200);
     let json: serde_json::Value = resp.json().await.expect("response should be JSON");
-    assert_eq!(json["object"], "chat.completion",
-        "should return a real OpenAI-shaped completion, got:\n{}", json);
-    assert!(json["choices"][0]["message"]["content"].is_string(),
-        "completion should carry message content, got:\n{}", json);
+    assert_eq!(
+        json["object"], "chat.completion",
+        "should return a real OpenAI-shaped completion, got:\n{}",
+        json
+    );
+    assert!(
+        json["choices"][0]["message"]["content"].is_string(),
+        "completion should carry message content, got:\n{}",
+        json
+    );
 
     server.shutdown().await.unwrap();
 }
@@ -99,25 +120,33 @@ async fn t04_serves_bundled_provider_behaviour() {
 #[tokio::test]
 async fn t05_bind_failure_returns_error_and_does_not_exit() {
     // Occupy a port, then try to bind the same one.
-    let occupied = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
+    let occupied = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
     let addr = occupied.addr();
 
-    let result = MockServer::builder()
-        .bind(addr.to_string())
-        .start()
-        .await;
+    let result = MockServer::builder().bind(addr.to_string()).start().await;
 
     // Assert the specific variant, not merely "some error" — a port clash must
     // be reported as Bind so the message can point at the real cause.
     match result {
         Err(vidaimock::Error::Bind { .. }) => {}
-        Err(other) => panic!("expected Error::Bind for an occupied port, got: {:?}", other),
+        Err(other) => panic!(
+            "expected Error::Bind for an occupied port, got: {:?}",
+            other
+        ),
         Ok(_) => panic!("binding an occupied port must fail"),
     }
 
     // The critical assertion: we are still running. Reaching this line at all
     // proves the library did not call process::exit.
-    assert_eq!(occupied.addr(), addr, "original server should be unaffected");
+    assert_eq!(
+        occupied.addr(),
+        addr,
+        "original server should be unaffected"
+    );
 
     occupied.shutdown().await.unwrap();
 }
@@ -126,13 +155,30 @@ async fn t05_bind_failure_returns_error_and_does_not_exit() {
 /// test suites possible.
 #[tokio::test]
 async fn t06_parallel_instances_are_isolated() {
-    let a = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
-    let b = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
-    let c = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
+    let a = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
+    let b = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
+    let c = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
 
     let ports = [a.addr().port(), b.addr().port(), c.addr().port()];
     let unique: std::collections::HashSet<_> = ports.iter().collect();
-    assert_eq!(unique.len(), 3, "each instance needs its own port, got {:?}", ports);
+    assert_eq!(
+        unique.len(),
+        3,
+        "each instance needs its own port, got {:?}",
+        ports
+    );
 
     for s in [&a, &b, &c] {
         let (status, _) = get(&format!("{}/health", s.base_url())).await;
@@ -147,7 +193,11 @@ async fn t06_parallel_instances_are_isolated() {
 /// T-07: explicit shutdown must actually stop serving.
 #[tokio::test]
 async fn t07_shutdown_stops_the_server() {
-    let server = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
+    let server = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
     let url = format!("{}/health", server.base_url());
 
     let (status, _) = get(&url).await;
@@ -170,7 +220,11 @@ async fn t07_shutdown_stops_the_server() {
 #[tokio::test]
 async fn t08_drop_cleans_up() {
     let url = {
-        let server = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
+        let server = MockServer::builder()
+            .bind("127.0.0.1:0")
+            .start()
+            .await
+            .unwrap();
         let url = format!("{}/health", server.base_url());
         let (status, _) = get(&url).await;
         assert_eq!(status, 200);
@@ -185,7 +239,10 @@ async fn t08_drop_cleans_up() {
         .timeout(Duration::from_secs(2))
         .send()
         .await;
-    assert!(result.is_err(), "dropping the handle should stop the server");
+    assert!(
+        result.is_err(),
+        "dropping the handle should stop the server"
+    );
 }
 
 /// T-10: no process-global side effects.
@@ -208,11 +265,14 @@ async fn t10_no_global_side_effects() {
     }
 
     // And concurrently, in case a global is initialised lazily on first request.
-    let servers = futures::future::join_all(
-        (0..3).map(|_| async {
-            MockServer::builder().bind("127.0.0.1:0").start().await.unwrap()
-        })
-    ).await;
+    let servers = futures::future::join_all((0..3).map(|_| async {
+        MockServer::builder()
+            .bind("127.0.0.1:0")
+            .start()
+            .await
+            .unwrap()
+    }))
+    .await;
     for s in &servers {
         let (status, _) = get(&format!("{}/health", s.base_url())).await;
         assert_eq!(status, 200);
@@ -237,8 +297,12 @@ async fn t11_isolated_mode_via_builder() {
     let (status, body) = get(&format!("{}/status", server.base_url())).await;
     assert_eq!(status, 200);
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(json["isolated"], serde_json::json!(true),
-        "/status should report isolated=true, got: {}", body);
+    assert_eq!(
+        json["isolated"],
+        serde_json::json!(true),
+        "/status should report isolated=true, got: {}",
+        body
+    );
 
     server.shutdown().await.unwrap();
 }
@@ -253,8 +317,10 @@ async fn t12_invalid_bind_address_returns_error() {
 
     match result {
         Err(vidaimock::Error::InvalidAddress { addr, .. }) => {
-            assert_eq!(addr, "not-a-valid-address",
-                "the error should name the address the caller supplied");
+            assert_eq!(
+                addr, "not-a-valid-address",
+                "the error should name the address the caller supplied"
+            );
         }
         Err(other) => panic!("expected Error::InvalidAddress, got: {:?}", other),
         Ok(_) => panic!("an unparseable bind address must fail"),
@@ -267,6 +333,9 @@ async fn t12_invalid_bind_address_returns_error() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(msg.contains("not-a-valid-address"),
-        "error message should quote the bad address, got: {}", msg);
+    assert!(
+        msg.contains("not-a-valid-address"),
+        "error message should quote the bad address, got: {}",
+        msg
+    );
 }

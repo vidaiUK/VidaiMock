@@ -93,9 +93,15 @@ pub mod internal {
 #[non_exhaustive]
 pub enum Error {
     /// The bind address could not be parsed or resolved.
-    InvalidAddress { addr: String, source: std::io::Error },
+    InvalidAddress {
+        addr: String,
+        source: std::io::Error,
+    },
     /// The address could not be bound — most often the port is already in use.
-    Bind { addr: String, source: std::io::Error },
+    Bind {
+        addr: String,
+        source: std::io::Error,
+    },
     /// Configuration could not be assembled.
     Config(String),
     /// The server task failed or panicked.
@@ -109,7 +115,11 @@ impl std::fmt::Display for Error {
                 write!(f, "invalid bind address '{}': {}", addr, source)
             }
             Error::Bind { addr, source } => {
-                write!(f, "failed to bind {}: {} (is the port already in use?)", addr, source)
+                write!(
+                    f,
+                    "failed to bind {}: {} (is the port already in use?)",
+                    addr, source
+                )
             }
             Error::Config(msg) => write!(f, "configuration error: {}", msg),
             Error::Runtime(msg) => write!(f, "server runtime error: {}", msg),
@@ -224,15 +234,22 @@ impl MockServerBuilder {
             // they need different fixes.
             match e.kind() {
                 std::io::ErrorKind::InvalidInput | std::io::ErrorKind::AddrNotAvailable => {
-                    Error::InvalidAddress { addr: self.bind.clone(), source: e }
+                    Error::InvalidAddress {
+                        addr: self.bind.clone(),
+                        source: e,
+                    }
                 }
-                _ => Error::Bind { addr: self.bind.clone(), source: e },
+                _ => Error::Bind {
+                    addr: self.bind.clone(),
+                    source: e,
+                },
             }
         })?;
 
-        let addr = listener
-            .local_addr()
-            .map_err(|e| Error::Bind { addr: self.bind.clone(), source: e })?;
+        let addr = listener.local_addr().map_err(|e| Error::Bind {
+            addr: self.bind.clone(),
+            source: e,
+        })?;
 
         let mut config = config::AppConfig::for_embedded(&self.config_dir, self.isolated)
             .map_err(|e| Error::Config(e.to_string()))?;
@@ -338,6 +355,8 @@ impl Drop for MockServer {
 
 impl std::fmt::Debug for MockServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MockServer").field("addr", &self.addr).finish()
+        f.debug_struct("MockServer")
+            .field("addr", &self.addr)
+            .finish()
     }
 }

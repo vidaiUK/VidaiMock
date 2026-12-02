@@ -17,19 +17,17 @@
  * VidaiMock: High-performance LLM API Mock Server.
  */
 
+use metrics_exporter_prometheus::PrometheusBuilder;
 use mimalloc::MiMalloc;
-use vidaimock::internal::config::AppConfig;
-use vidaimock::internal::server::start_server;
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
-use metrics_exporter_prometheus::PrometheusBuilder;
+use vidaimock::internal::config::AppConfig;
+use vidaimock::internal::server::start_server;
 
 // Process-global. Belongs to the binary, never the library: a crate cannot
 // choose the allocator for its host, and only one may be set per process.
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
-
-
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::load()?;
@@ -56,9 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => Level::INFO,
     };
 
-    let subscriber = FmtSubscriber::builder()
-        .with_max_level(log_level)
-        .finish();
+    let subscriber = FmtSubscriber::builder().with_max_level(log_level).finish();
 
     if let Err(e) = tracing::subscriber::set_global_default(subscriber) {
         eprintln!("ERROR: Failed to initialize logging: {}", e);
@@ -66,10 +62,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if config.log_level != "off" {
-        let isolation_note = if config.isolated { " — ISOLATED (embedded defaults disabled)" } else { "" };
+        let isolation_note = if config.isolated {
+            " — ISOLATED (embedded defaults disabled)"
+        } else {
+            ""
+        };
         tracing::info!(
             "VidaiMock Initialization (Workers: {}, Latency: {}ms, Mode: {}{})",
-            workers, config.latency.base_ms, config.latency.mode, isolation_note
+            workers,
+            config.latency.base_ms,
+            config.latency.mode,
+            isolation_note
         );
 
         // Diagnostic: list embedded assets. Suppressed in isolated mode
@@ -85,7 +88,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let registry = vidaimock::internal::provider::init_registry_with_options(
-        &config.config_dir, config.isolated);
+        &config.config_dir,
+        config.isolated,
+    );
 
     let addr = format!("{}:{}", config.host, config.port);
     let port = config.port;
@@ -101,7 +106,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // non-zero exit.
     if let Err(e) = result {
         eprintln!("ERROR: Failed to bind to address {}: {}", addr, e);
-        eprintln!("       This usually means the port {} is already in use by another process.", port);
+        eprintln!(
+            "       This usually means the port {} is already in use by another process.",
+            port
+        );
         eprintln!("       Try using a different port with --port <PORT>.");
         std::process::exit(1);
     }

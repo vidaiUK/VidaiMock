@@ -60,14 +60,26 @@ async fn post(server: &MockServer, path: &str, body: serde_json::Value) -> Strin
 /// The stock OpenAI chat stream in JSON mode streams `{"x":1}`.
 #[tokio::test]
 async fn openai_json_mode_stream_frames_parse() {
-    let server = MockServer::builder().bind("127.0.0.1:0").start().await.unwrap();
-    let wire = post(&server, "/v1/chat/completions", serde_json::json!({
-        "model": "gpt-4o", "stream": true,
-        "messages": [{"role": "user", "content": "json please"}],
-        "response_format": {"type": "json_object"}
-    })).await;
+    let server = MockServer::builder()
+        .bind("127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
+    let wire = post(
+        &server,
+        "/v1/chat/completions",
+        serde_json::json!({
+            "model": "gpt-4o", "stream": true,
+            "messages": [{"role": "user", "content": "json please"}],
+            "response_format": {"type": "json_object"}
+        }),
+    )
+    .await;
     assert_frames_parse(&wire);
-    assert!(wire.contains(r#"{\"x\":1}"#), "escaped content missing, wire:\n{wire}");
+    assert!(
+        wire.contains(r#"{\"x\":1}"#),
+        "escaped content missing, wire:\n{wire}"
+    );
 }
 
 /// One test provider per bundled per-chunk template, each streaming text with
@@ -77,7 +89,8 @@ fn write_config() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("vidaimock-escape-{}", std::process::id()));
     let providers = dir.join("providers");
     std::fs::create_dir_all(&providers).unwrap();
-    let body = format!(r#"'{{"choices":[{{"message":{{"role":"assistant","content":"{TRICKY}"}}}}]}}'"#);
+    let body =
+        format!(r#"'{{"choices":[{{"message":{{"role":"assistant","content":"{TRICKY}"}}}}]}}'"#);
     for (name, template, raw) in [
         ("openai", "openai/stream_chunk.json.j2", false),
         ("anthropic", "anthropic/stream/delta.json.j2", true),
@@ -106,13 +119,24 @@ async fn bundled_chunk_templates_escape_text() {
         .await
         .unwrap();
     for name in ["openai", "anthropic", "gemini", "cohere"] {
-        let wire = post(&server, &format!("/esc/{name}"), serde_json::json!({
-            "model": "m", "stream": true,
-            "messages": [{"role": "user", "content": "x"}]
-        })).await;
+        let wire = post(
+            &server,
+            &format!("/esc/{name}"),
+            serde_json::json!({
+                "model": "m", "stream": true,
+                "messages": [{"role": "user", "content": "x"}]
+            }),
+        )
+        .await;
         assert_frames_parse(&wire);
-        assert!(wire.contains(r#"\"hi\""#), "{name}: escaped quote missing, wire:\n{wire}");
-        assert!(wire.contains(r#"back\\slash"#), "{name}: escaped backslash missing, wire:\n{wire}");
+        assert!(
+            wire.contains(r#"\"hi\""#),
+            "{name}: escaped quote missing, wire:\n{wire}"
+        );
+        assert!(
+            wire.contains(r#"back\\slash"#),
+            "{name}: escaped backslash missing, wire:\n{wire}"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

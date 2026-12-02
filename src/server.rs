@@ -22,23 +22,28 @@
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
-
 use crate::config::AppConfig;
-use crate::handlers::{AppState, health_check, mock_handler, echo_handler, status_handler, models_handler, streaming_handler};
+use crate::handlers::{
+    echo_handler, health_check, mock_handler, models_handler, status_handler, streaming_handler,
+    AppState,
+};
 // use crate::formats::load_response; // Removed
 
-use metrics_exporter_prometheus::PrometheusHandle;
-use tower_http::trace::TraceLayer;
 use axum::{
     extract::Request,
     middleware::{self, Next},
     response::IntoResponse,
-    routing::{get, post, any},
-    Router,
-    Extension,
+    routing::{any, get, post},
+    Extension, Router,
 };
+use metrics_exporter_prometheus::PrometheusHandle;
+use tower_http::trace::TraceLayer;
 
-pub async fn start_server(config: AppConfig, metrics_handle: PrometheusHandle, registry: Arc<crate::provider::ProviderRegistry>) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn start_server(
+    config: AppConfig,
+    metrics_handle: PrometheusHandle,
+    registry: Arc<crate::provider::ProviderRegistry>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let addr = format!("{}:{}", config.host, config.port);
 
     // Bind the listener first to catch port-in-use errors early.
@@ -49,7 +54,7 @@ pub async fn start_server(config: AppConfig, metrics_handle: PrometheusHandle, r
     // runner. main() turns this back into the same message and exit code the
     // CLI has always produced.
     let listener = TcpListener::bind(&addr).await?;
-    
+
     // Useful when passing port 0 (which means "pick an available port").
     let local_addr = listener.local_addr().unwrap();
 
@@ -61,7 +66,7 @@ pub async fn start_server(config: AppConfig, metrics_handle: PrometheusHandle, r
 
     println!("🚀 VidaiMock is running at http://{}", local_addr);
     tracing::info!("Listening on {}", local_addr);
-    
+
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
@@ -69,9 +74,13 @@ pub async fn start_server(config: AppConfig, metrics_handle: PrometheusHandle, r
     Ok(())
 }
 
-pub async fn create_app(config: AppConfig, metrics_handle: Option<PrometheusHandle>, registry: Arc<crate::provider::ProviderRegistry>) -> Router {
+pub async fn create_app(
+    config: AppConfig,
+    metrics_handle: Option<PrometheusHandle>,
+    registry: Arc<crate::provider::ProviderRegistry>,
+) -> Router {
     // Legacy support logic removed as we fully transition to providers for content types too
-    
+
     let state = Arc::new(AppState {
         config: Arc::new(config.clone()),
         registry,
@@ -83,14 +92,14 @@ pub async fn create_app(config: AppConfig, metrics_handle: Option<PrometheusHand
 
     // Register endpoints
     let mut registered_paths = std::collections::HashSet::new();
-    
+
     for endpoint in &config.endpoints {
         if endpoint.format == "echo" {
-             app = app.route(&endpoint.path, any(echo_handler));
+            app = app.route(&endpoint.path, any(echo_handler));
         } else if endpoint.path.contains("stream") {
-             app = app.route(&endpoint.path, post(streaming_handler));
+            app = app.route(&endpoint.path, post(streaming_handler));
         } else {
-             app = app.route(&endpoint.path, post(mock_handler));
+            app = app.route(&endpoint.path, post(mock_handler));
         }
         registered_paths.insert(endpoint.path.clone());
     }
@@ -123,25 +132,41 @@ pub async fn create_app(config: AppConfig, metrics_handle: Option<PrometheusHand
     register_default!("/v1beta/openai/embeddings", post, mock_handler);
     // Gemini AI Studio /v1/models paths - POST for generateContent
     register_default!("/v1/models/{model_action}", post, mock_handler);
-    
+
     // Azure OpenAI paths
-    register_default!("/openai/deployments/{deployment}/chat/completions", post, mock_handler);
-    register_default!("/openai/deployments/{deployment}/embeddings", post, mock_handler);
+    register_default!(
+        "/openai/deployments/{deployment}/chat/completions",
+        post,
+        mock_handler
+    );
+    register_default!(
+        "/openai/deployments/{deployment}/embeddings",
+        post,
+        mock_handler
+    );
 
     // Anthropic models
     if !registered_paths.contains("/v1/models/{model_action}") {
-         app = app.route("/v1/models/{model_action}", get(models_handler));
+        app = app.route("/v1/models/{model_action}", get(models_handler));
     }
     register_default!("/v1/messages/stream", post, mock_handler);
 
     // Bedrock paths
     register_default!("/model/{model_id}/invoke", post, mock_handler);
     register_default!("/model/{model_id}/converse", post, mock_handler);
-    register_default!("/model/{model_id}/invoke-with-response-stream", post, mock_handler);
+    register_default!(
+        "/model/{model_id}/invoke-with-response-stream",
+        post,
+        mock_handler
+    );
     register_default!("/model/{model_id}/converse-stream", post, mock_handler);
 
     // Vertex AI paths
-    register_default!("/v1/projects/{project}/locations/{location}/publishers/google/models/{model_action}", post, mock_handler);
+    register_default!(
+        "/v1/projects/{project}/locations/{location}/publishers/google/models/{model_action}",
+        post,
+        mock_handler
+    );
 
     // Register metrics endpoint if handle is provided
     if let Some(handle) = metrics_handle {
@@ -149,12 +174,13 @@ pub async fn create_app(config: AppConfig, metrics_handle: Option<PrometheusHand
     }
 
     // Every method reaches the provider matcher; providers declare `methods`.
-    let body_limit = usize::try_from(config.max_body_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
+    let body_limit =
+        usize::try_from(config.max_body_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
     app.fallback(any(mock_handler))
-       .layer(axum::extract::DefaultBodyLimit::max(body_limit))
-       .layer(Extension(state))
-       .layer(TraceLayer::new_for_http())
-       .layer(middleware::from_fn(track_metrics))
+        .layer(axum::extract::DefaultBodyLimit::max(body_limit))
+        .layer(Extension(state))
+        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(track_metrics))
 }
 
 async fn track_metrics(req: Request, next: Next) -> impl IntoResponse {
@@ -195,18 +221,18 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-    
+
     tracing::info!("Signal received, starting graceful shutdown...");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::{Request, StatusCode};
     use axum::body::Body;
-    use tower::ServiceExt; // for oneshot
-    use std::path::PathBuf;
+    use axum::http::{Request, StatusCode};
     use std::collections::HashMap;
+    use std::path::PathBuf;
+    use tower::ServiceExt; // for oneshot
 
     fn get_test_config() -> AppConfig {
         AppConfig {
@@ -214,7 +240,7 @@ mod tests {
             port: 0,
             workers: 1,
             log_level: "debug".to_string(),
-            config_dir: PathBuf::from("config"), 
+            config_dir: PathBuf::from("config"),
             latency: crate::config::LatencyConfig {
                 mode: "benchmark".to_string(),
                 base_ms: 0,
@@ -246,7 +272,10 @@ mod tests {
             matcher: "^/v1/chat/completions$".to_string(),
             request_mapping: HashMap::new(),
             response_template: None,
-            response_body: Some(r#"{"id": "test-id", "object": "chat.completion", "model": "test-model"}"#.to_string()),
+            response_body: Some(
+                r#"{"id": "test-id", "object": "chat.completion", "model": "test-model"}"#
+                    .to_string(),
+            ),
             stream: None,
             status_code: None,
             error_template: None,
@@ -267,13 +296,17 @@ mod tests {
         // Pass a non-existent dir so only embedded providers load (filesystem
         // overlay empty). This mirrors the behaviour when a binary is run
         // without --config-dir on a machine without a config/ directory.
-        registry.load_from_dir(&PathBuf::from("non_existent_dir_regression")).unwrap();
+        registry
+            .load_from_dir(&PathBuf::from("non_existent_dir_regression"))
+            .unwrap();
         Arc::new(registry)
     }
 
     /// Collects an Axum streaming response body into a single Vec<u8>.
     async fn drain_body(resp: axum::http::Response<Body>) -> Vec<u8> {
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         bytes.to_vec()
     }
 
@@ -284,7 +317,12 @@ mod tests {
         let app = create_app(config, None, registry).await;
 
         let response = app
-            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
 
@@ -309,12 +347,14 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
 
         assert_eq!(body["id"], "test-id");
     }
-    
+
     #[tokio::test]
     async fn test_echo_endpoint() {
         let mut config = get_test_config();
@@ -330,7 +370,7 @@ mod tests {
             format: "echo".to_string(),
             content_type: None,
         }];
-        
+
         let app = create_app(config, None, get_test_registry()).await;
         let body_content = r#"{"test": "echo"}"#;
 
@@ -346,96 +386,137 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
-        
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(&bytes[..], body_content.as_bytes());
     }
 
     #[tokio::test]
     async fn test_multiprovider_endpoints() {
         let config = get_test_config();
-        
+
         // Setup registry with multiple providers
         let mut registry = crate::provider::ProviderRegistry::new();
-        
+
         // OpenAI
-        registry.add_provider(crate::provider::ProviderConfig {
-            name: "openai".to_string(),
-            matcher: "^/v1/chat/completions$".to_string(),
-            request_mapping: HashMap::new(),
-            response_template: None,
-            response_body: Some(r#"{"object": "chat.completion"}"#.to_string()),
-            stream: None,
-            status_code: None,
-            error_template: None,
-            priority: 0,
-            response_headers: Default::default(),
-            methods: None,
-            body_encoding: None,
-            scenarios: None,
-        }).unwrap();
+        registry
+            .add_provider(crate::provider::ProviderConfig {
+                name: "openai".to_string(),
+                matcher: "^/v1/chat/completions$".to_string(),
+                request_mapping: HashMap::new(),
+                response_template: None,
+                response_body: Some(r#"{"object": "chat.completion"}"#.to_string()),
+                stream: None,
+                status_code: None,
+                error_template: None,
+                priority: 0,
+                response_headers: Default::default(),
+                methods: None,
+                body_encoding: None,
+                scenarios: None,
+            })
+            .unwrap();
 
         // Anthropic
-        registry.add_provider(crate::provider::ProviderConfig {
-            name: "anthropic".to_string(),
-            matcher: "^/v1/messages$".to_string(),
-            request_mapping: HashMap::new(),
-            response_template: None,
-            response_body: Some(r#"{"type": "message"}"#.to_string()),
-            stream: None,
-            status_code: None,
-            error_template: None,
-            priority: 0,
-            response_headers: Default::default(),
-            methods: None,
-            body_encoding: None,
-            scenarios: None,
-        }).unwrap();
+        registry
+            .add_provider(crate::provider::ProviderConfig {
+                name: "anthropic".to_string(),
+                matcher: "^/v1/messages$".to_string(),
+                request_mapping: HashMap::new(),
+                response_template: None,
+                response_body: Some(r#"{"type": "message"}"#.to_string()),
+                stream: None,
+                status_code: None,
+                error_template: None,
+                priority: 0,
+                response_headers: Default::default(),
+                methods: None,
+                body_encoding: None,
+                scenarios: None,
+            })
+            .unwrap();
 
         // Gemini
-        registry.add_provider(crate::provider::ProviderConfig {
-            name: "gemini".to_string(),
-            matcher: "^/gemini$".to_string(),
-            request_mapping: HashMap::new(),
-            response_template: None,
-            response_body: Some(r#"{"candidates": []}"#.to_string()),
-            stream: None,
-            status_code: None,
-            error_template: None,
-            priority: 0,
-            response_headers: Default::default(),
-            methods: None,
-            body_encoding: None,
-            scenarios: None,
-        }).unwrap();
+        registry
+            .add_provider(crate::provider::ProviderConfig {
+                name: "gemini".to_string(),
+                matcher: "^/gemini$".to_string(),
+                request_mapping: HashMap::new(),
+                response_template: None,
+                response_body: Some(r#"{"candidates": []}"#.to_string()),
+                stream: None,
+                status_code: None,
+                error_template: None,
+                priority: 0,
+                response_headers: Default::default(),
+                methods: None,
+                body_encoding: None,
+                scenarios: None,
+            })
+            .unwrap();
 
         let app = create_app(config, None, Arc::new(registry)).await;
 
         // Test OpenAI
-        let response = app.clone()
-            .oneshot(Request::builder().method("POST").uri("/v1/chat/completions").header("content-type", "application/json").body(Body::from("{}")).unwrap())
-            .await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let body_str = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(body_str.contains("chat.completion"));
 
         // Test Anthropic
-        let response = app.clone()
-            .oneshot(Request::builder().method("POST").uri("/v1/messages").header("content-type", "application/json").body(Body::from("{}")).unwrap())
-            .await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let body_str = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(body_str.contains("type\": \"message"));
 
         // Test Gemini
-        let response = app.clone()
-            .oneshot(Request::builder().method("POST").uri("/gemini").header("content-type", "application/json").body(Body::from("{}")).unwrap())
-            .await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/gemini")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let body_str = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(body_str.contains("candidates"));
     }
@@ -446,11 +527,19 @@ mod tests {
         let app = create_app(config, None, get_test_registry()).await;
 
         let response = app
-            .oneshot(Request::builder().uri("/status").body(Body::empty()).unwrap())
-            .await.unwrap();
+            .oneshot(
+                Request::builder()
+                    .uri("/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
 
         assert_eq!(body["port"], 0);
@@ -471,21 +560,32 @@ mod tests {
         let app = create_app(get_test_config(), None, get_embedded_registry()).await;
         let body = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_tokens":5,"stream":true}"#;
 
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         let bytes = drain_body(resp).await;
         let text = String::from_utf8(bytes).unwrap();
 
-        assert!(text.contains(r#""finish_reason":"stop""#),
-            "stream must include a chunk with finish_reason=stop before [DONE]; got:\n{}", text);
-        assert!(text.ends_with("data: [DONE]\n\n"),
+        assert!(
+            text.contains(r#""finish_reason":"stop""#),
+            "stream must include a chunk with finish_reason=stop before [DONE]; got:\n{}",
+            text
+        );
+        assert!(
+            text.ends_with("data: [DONE]\n\n"),
             "stream must end with 'data: [DONE]\\n\\n'; got tail:\n{}",
-            &text[text.len().saturating_sub(100)..]);
+            &text[text.len().saturating_sub(100)..]
+        );
     }
 
     /// VM-002: every SSE event must end with a blank line (\n\n), including
@@ -496,26 +596,43 @@ mod tests {
         let app = create_app(get_test_config(), None, get_embedded_registry()).await;
         let body = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_tokens":5,"stream":true,"stream_options":{"include_usage":true}}"#;
 
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let text = String::from_utf8(drain_body(resp).await).unwrap();
 
         // The usage chunk is the one with "usage":{"prompt_tokens":... .
         // It must be followed by "\n\ndata: [DONE]" — not just "\ndata:".
-        assert!(text.contains("\"usage\":{"),
-            "stream must include a usage chunk when include_usage=true");
+        assert!(
+            text.contains("\"usage\":{"),
+            "stream must include a usage chunk when include_usage=true"
+        );
         let usage_idx = text.find("\"usage\":{").unwrap();
         let tail = &text[usage_idx..];
         // Find the end of the usage JSON object, then assert \n\n follows.
-        let done_idx = tail.find("data: [DONE]")
+        let done_idx = tail
+            .find("data: [DONE]")
             .expect("expected [DONE] frame after usage chunk");
         let between = &tail[..done_idx];
-        assert!(between.ends_with("\n\n"),
+        assert!(
+            between.ends_with("\n\n"),
             "usage chunk must be terminated with blank line before [DONE]; got bytes: {:?}",
-            between.as_bytes().iter().rev().take(6).rev().collect::<Vec<_>>());
+            between
+                .as_bytes()
+                .iter()
+                .rev()
+                .take(6)
+                .rev()
+                .collect::<Vec<_>>()
+        );
     }
 
     /// VM-005: ?chaos_status=500 query param produces an OpenAI-shaped JSON
@@ -527,11 +644,17 @@ mod tests {
         let app = create_app(get_test_config(), None, get_embedded_registry()).await;
         let body = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#;
 
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/chat/completions?chaos_status=503")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions?chaos_status=503")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
 
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         let content_type = resp.headers().get("content-type").cloned();
@@ -540,8 +663,11 @@ mod tests {
             .expect("chaos response must be valid JSON (not plain text)");
 
         assert_eq!(content_type.unwrap().to_str().unwrap(), "application/json");
-        assert!(json.get("error").is_some(),
-            "OpenAI error envelope must have top-level 'error' key; got: {}", text);
+        assert!(
+            json.get("error").is_some(),
+            "OpenAI error envelope must have top-level 'error' key; got: {}",
+            text
+        );
     }
 
     /// VM-005 (streaming): ?chaos_status=500 on a streaming request must
@@ -550,21 +676,31 @@ mod tests {
     #[tokio::test]
     async fn test_vm005_chaos_status_on_streaming_returns_non_streaming_error() {
         let app = create_app(get_test_config(), None, get_embedded_registry()).await;
-        let body = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+        let body =
+            r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
 
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/chat/completions?chaos_status=500")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions?chaos_status=500")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
 
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         // Body must be JSON, not SSE (no "data:" prefixes).
         let text = String::from_utf8(drain_body(resp).await).unwrap();
-        assert!(!text.starts_with("data:"),
-            "chaos on streaming must return non-streaming JSON body; got:\n{}", text);
-        let _json: serde_json::Value = serde_json::from_str(&text)
-            .expect("streaming chaos response body must be valid JSON");
+        assert!(
+            !text.starts_with("data:"),
+            "chaos on streaming must return non-streaming JSON body; got:\n{}",
+            text
+        );
+        let _json: serde_json::Value =
+            serde_json::from_str(&text).expect("streaming chaos response body must be valid JSON");
     }
 
     /// VM-005: X-Vidai-Chaos-Drop=100 must return a JSON error envelope,
@@ -575,24 +711,38 @@ mod tests {
         let app = create_app(get_test_config(), None, get_embedded_registry()).await;
         let body = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#;
 
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .header("x-vidai-chaos-drop", "100")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .header("x-vidai-chaos-drop", "100")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
 
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let content_type = resp.headers().get("content-type").cloned()
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .cloned()
             .expect("missing content-type header");
-        assert_eq!(content_type.to_str().unwrap(), "application/json",
-            "chaos response must carry application/json content-type");
+        assert_eq!(
+            content_type.to_str().unwrap(),
+            "application/json",
+            "chaos response must carry application/json content-type"
+        );
 
         let text = String::from_utf8(drain_body(resp).await).unwrap();
-        let json: serde_json::Value = serde_json::from_str(&text)
-            .expect("chaos response must be valid JSON");
-        assert!(json.get("error").is_some(),
-            "OpenAI error envelope must have top-level 'error' key");
+        let json: serde_json::Value =
+            serde_json::from_str(&text).expect("chaos response must be valid JSON");
+        assert!(
+            json.get("error").is_some(),
+            "OpenAI error envelope must have top-level 'error' key"
+        );
     }
 
     /// VM-006: Anthropic streaming events must each be separated by a blank
@@ -604,21 +754,31 @@ mod tests {
         let app = create_app(get_test_config(), None, get_embedded_registry()).await;
         let body = r#"{"model":"claude","max_tokens":30,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
 
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
 
         assert_eq!(resp.status(), StatusCode::OK);
         let text = String::from_utf8(drain_body(resp).await).unwrap();
 
         // First event must be message_start.
-        let first_event_line = text.lines()
+        let first_event_line = text
+            .lines()
             .find(|l| l.starts_with("event: "))
             .expect("no event: lines found in Anthropic stream");
-        assert_eq!(first_event_line, "event: message_start",
-            "Anthropic streaming must start with message_start; got: {}", first_event_line);
+        assert_eq!(
+            first_event_line, "event: message_start",
+            "Anthropic streaming must start with message_start; got: {}",
+            first_event_line
+        );
 
         // Every inter-event transition must be separated by `\n\n`.
         // We check this by scanning for every occurrence of "\nevent:" and
@@ -633,16 +793,21 @@ mod tests {
             // absolute is the \n before "event:". For the 2nd event onward,
             // bytes[absolute - 1] must also be \n (i.e. a blank line).
             if events_seen >= 1 {
-                assert!(absolute >= 1 && bytes[absolute - 1] == b'\n',
+                assert!(
+                    absolute >= 1 && bytes[absolute - 1] == b'\n',
                     "event at byte {} not preceded by blank line; context: {:?}",
                     absolute,
-                    &text[absolute.saturating_sub(20)..(absolute + 20).min(text.len())]);
+                    &text[absolute.saturating_sub(20)..(absolute + 20).min(text.len())]
+                );
             }
             events_seen += 1;
             pos = absolute + 1;
         }
-        assert!(events_seen >= 7,
-            "expected at least 7 Anthropic event types; found {}", events_seen);
+        assert!(
+            events_seen >= 7,
+            "expected at least 7 Anthropic event types; found {}",
+            events_seen
+        );
     }
 
     /// VM-006 (order): even with framing fixed, the event order itself
@@ -653,33 +818,51 @@ mod tests {
         let app = create_app(get_test_config(), None, get_embedded_registry()).await;
         let body = r#"{"model":"claude","max_tokens":30,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
 
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
 
         let text = String::from_utf8(drain_body(resp).await).unwrap();
-        let events: Vec<&str> = text.lines()
-            .filter(|l| l.starts_with("event: "))
-            .collect();
+        let events: Vec<&str> = text.lines().filter(|l| l.starts_with("event: ")).collect();
 
         // Find indices of the three ordering-critical events.
-        let pos_start = events.iter().position(|e| *e == "event: message_start")
+        let pos_start = events
+            .iter()
+            .position(|e| *e == "event: message_start")
             .expect("missing message_start");
-        let pos_block_start = events.iter().position(|e| *e == "event: content_block_start")
+        let pos_block_start = events
+            .iter()
+            .position(|e| *e == "event: content_block_start")
             .expect("missing content_block_start");
-        let pos_first_delta = events.iter().position(|e| *e == "event: content_block_delta")
+        let pos_first_delta = events
+            .iter()
+            .position(|e| *e == "event: content_block_delta")
             .expect("missing content_block_delta");
-        let pos_stop = events.iter().position(|e| *e == "event: message_stop")
+        let pos_stop = events
+            .iter()
+            .position(|e| *e == "event: message_stop")
             .expect("missing message_stop");
 
-        assert!(pos_start < pos_block_start,
-            "message_start must precede content_block_start");
-        assert!(pos_block_start < pos_first_delta,
-            "content_block_start must precede content_block_delta");
-        assert!(pos_first_delta < pos_stop,
-            "content_block_delta must precede message_stop");
+        assert!(
+            pos_start < pos_block_start,
+            "message_start must precede content_block_start"
+        );
+        assert!(
+            pos_block_start < pos_first_delta,
+            "content_block_start must precede content_block_delta"
+        );
+        assert!(
+            pos_first_delta < pos_stop,
+            "content_block_delta must precede message_stop"
+        );
     }
 
     /// VM-007: Anthropic `/v1/messages` without `max_tokens` must return
@@ -690,20 +873,33 @@ mod tests {
         let app = create_app(get_test_config(), None, get_embedded_registry()).await;
         let body = r#"{"model":"claude","messages":[{"role":"user","content":"hi"}]}"#;
 
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
 
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST,
-            "missing max_tokens must return HTTP 400");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "missing max_tokens must return HTTP 400"
+        );
 
         let text = String::from_utf8(drain_body(resp).await).unwrap();
-        let json: serde_json::Value = serde_json::from_str(&text)
-            .expect("error body must be valid JSON");
-        assert_eq!(json.get("type").and_then(|v| v.as_str()), Some("error"),
-            "Anthropic error envelope must have type=error; got: {}", text);
+        let json: serde_json::Value =
+            serde_json::from_str(&text).expect("error body must be valid JSON");
+        assert_eq!(
+            json.get("type").and_then(|v| v.as_str()),
+            Some("error"),
+            "Anthropic error envelope must have type=error; got: {}",
+            text
+        );
         assert_eq!(
             json["error"]["type"].as_str(),
             Some("invalid_request_error"),
@@ -723,13 +919,20 @@ mod tests {
     #[tokio::test]
     async fn test_vm007_anthropic_with_max_tokens_returns_200() {
         let app = create_app(get_test_config(), None, get_embedded_registry()).await;
-        let body = r#"{"model":"claude","max_tokens":30,"messages":[{"role":"user","content":"hi"}]}"#;
+        let body =
+            r#"{"model":"claude","max_tokens":30,"messages":[{"role":"user","content":"hi"}]}"#;
 
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
 
         assert_eq!(resp.status(), StatusCode::OK);
     }
@@ -742,21 +945,31 @@ mod tests {
         let app = create_app(get_test_config(), None, get_embedded_registry()).await;
         let body = r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
 
-        let resp = app.oneshot(
-            Request::builder().method("POST")
-                .uri("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
 
         assert_eq!(resp.status(), StatusCode::OK);
         let text = String::from_utf8(drain_body(resp).await).unwrap();
 
-        assert!(!text.contains("[DONE]"),
-            "Gemini stream must not emit [DONE] sentinel; got:\n{}", text);
+        assert!(
+            !text.contains("[DONE]"),
+            "Gemini stream must not emit [DONE] sentinel; got:\n{}",
+            text
+        );
         // Must still contain at least one real data: frame.
-        assert!(text.contains("data: {"),
-            "Gemini stream should contain at least one JSON data frame");
+        assert!(
+            text.contains("data: {"),
+            "Gemini stream should contain at least one JSON data frame"
+        );
     }
 
     /// VM-008 follow-up: Gemini streaming chunk shape contract.
@@ -769,33 +982,48 @@ mod tests {
         let app = create_app(get_test_config(), None, get_embedded_registry()).await;
         let body = r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
 
-        let resp = app.oneshot(
-            Request::builder().method("POST")
-                .uri("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
 
         let text = String::from_utf8(drain_body(resp).await).unwrap();
 
         // Collect JSON payloads from every `data:` frame.
-        let frames: Vec<serde_json::Value> = text.lines()
+        let frames: Vec<serde_json::Value> = text
+            .lines()
             .filter_map(|l| l.strip_prefix("data: "))
             .filter(|j| j.starts_with('{'))
             .filter_map(|j| serde_json::from_str(j).ok())
             .collect();
 
-        assert!(frames.len() >= 2,
+        assert!(
+            frames.len() >= 2,
             "expected at least 2 frames (>=1 intermediate + 1 final); got {}",
-            frames.len());
+            frames.len()
+        );
 
         // Final chunk must carry finishReason=STOP and usageMetadata.
         let final_frame = frames.last().unwrap();
         let final_finish = final_frame["candidates"][0]["finishReason"].as_str();
-        assert_eq!(final_finish, Some("STOP"),
-            "final chunk must carry finishReason=STOP; got frame: {}", final_frame);
-        assert!(final_frame.get("usageMetadata").is_some(),
-            "final chunk must carry usageMetadata; got: {}", final_frame);
+        assert_eq!(
+            final_finish,
+            Some("STOP"),
+            "final chunk must carry finishReason=STOP; got frame: {}",
+            final_frame
+        );
+        assert!(
+            final_frame.get("usageMetadata").is_some(),
+            "final chunk must carry usageMetadata; got: {}",
+            final_frame
+        );
 
         // Every intermediate chunk must carry finishReason=null and must NOT
         // carry usageMetadata. This is the specific shape google-genai SDK
@@ -805,12 +1033,15 @@ mod tests {
             assert!(
                 finish.is_null(),
                 "intermediate chunk {} must have finishReason=null; got {}; frame: {}",
-                i, finish, frame
+                i,
+                finish,
+                frame
             );
             assert!(
                 frame.get("usageMetadata").is_none(),
                 "intermediate chunk {} must NOT carry usageMetadata; got frame: {}",
-                i, frame
+                i,
+                frame
             );
         }
     }
@@ -822,11 +1053,17 @@ mod tests {
     async fn test_openai_non_streaming_still_works() {
         let app = create_app(get_test_config(), None, get_embedded_registry()).await;
         let body = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#;
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let text = String::from_utf8(drain_body(resp).await).unwrap();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -841,17 +1078,22 @@ mod tests {
     async fn test_xmockstatus_header_still_works() {
         let app = create_app(get_test_config(), None, get_embedded_registry()).await;
         let body = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#;
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .header("x-mock-status", "429")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .header("x-mock-status", "429")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         // Body is rendered from error_template (since status is an error).
         let text = String::from_utf8(drain_body(resp).await).unwrap();
-        let _: serde_json::Value = serde_json::from_str(&text)
-            .expect("body must be valid JSON");
+        let _: serde_json::Value = serde_json::from_str(&text).expect("body must be valid JSON");
     }
 
     // ─── VM-009: Agentic tool-loop termination (end-to-end) ──────────────
@@ -879,11 +1121,17 @@ mod tests {
                 {"role": "tool", "tool_call_id": "call_1", "content": "15°C cloudy"}
             ]
         }"#;
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         let text = String::from_utf8(drain_body(resp).await).unwrap();
@@ -891,12 +1139,21 @@ mod tests {
         let choice = &json["choices"][0];
         let msg = &choice["message"];
 
-        assert_eq!(choice["finish_reason"], "stop",
-            "finish_reason must be 'stop' after tool result, not 'tool_calls'; got:\n{}", text);
-        assert!(msg.get("tool_calls").is_none() || msg["tool_calls"].is_null(),
-            "response must NOT include tool_calls after a tool result; got:\n{}", text);
-        assert!(msg["content"].as_str().is_some(),
-            "response must include text content after a tool result; got:\n{}", text);
+        assert_eq!(
+            choice["finish_reason"], "stop",
+            "finish_reason must be 'stop' after tool result, not 'tool_calls'; got:\n{}",
+            text
+        );
+        assert!(
+            msg.get("tool_calls").is_none() || msg["tool_calls"].is_null(),
+            "response must NOT include tool_calls after a tool result; got:\n{}",
+            text
+        );
+        assert!(
+            msg["content"].as_str().is_some(),
+            "response must include text content after a tool result; got:\n{}",
+            text
+        );
     }
 
     /// VM-009 / OpenAI (regression guard): with `tools` and NO tool result in
@@ -910,11 +1167,17 @@ mod tests {
             "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {}}}],
             "messages": [{"role": "user", "content": "Weather?"}]
         }"#;
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let text = String::from_utf8(drain_body(resp).await).unwrap();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(json["choices"][0]["finish_reason"], "tool_calls");
@@ -941,21 +1204,34 @@ mod tests {
                 ]}
             ]
         }"#;
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         let text = String::from_utf8(drain_body(resp).await).unwrap();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
 
-        assert_eq!(json["stop_reason"], "end_turn",
-            "stop_reason must be 'end_turn' after tool_result, not 'tool_use'; got:\n{}", text);
+        assert_eq!(
+            json["stop_reason"], "end_turn",
+            "stop_reason must be 'end_turn' after tool_result, not 'tool_use'; got:\n{}",
+            text
+        );
         let first_block_type = json["content"][0]["type"].as_str();
-        assert_eq!(first_block_type, Some("text"),
-            "first content block must be 'text' after tool_result, not 'tool_use'; got:\n{}", text);
+        assert_eq!(
+            first_block_type,
+            Some("text"),
+            "first content block must be 'text' after tool_result, not 'tool_use'; got:\n{}",
+            text
+        );
     }
 
     /// VM-009 / Anthropic (regression guard): with `tools` but only the
@@ -969,11 +1245,17 @@ mod tests {
             "tools": [{"name": "get_weather", "description": "x", "input_schema": {"type":"object"}}],
             "messages": [{"role": "user", "content": "Weather?"}]
         }"#;
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let text = String::from_utf8(drain_body(resp).await).unwrap();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(json["stop_reason"], "tool_use");
@@ -994,26 +1276,40 @@ mod tests {
             ],
             "tools": [{"functionDeclarations": [{"name": "get_weather", "parameters": {}}]}]
         }"#;
-        let resp = app.oneshot(
-            Request::builder().method("POST")
-                .uri("/v1beta/models/gemini-2.5-flash:generateContent")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/models/gemini-2.5-flash:generateContent")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         let text = String::from_utf8(drain_body(resp).await).unwrap();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         let first_part = &json["candidates"][0]["content"]["parts"][0];
 
-        assert!(first_part.get("text").is_some(),
-            "first part must carry text after functionResponse; got:\n{}", text);
-        assert!(first_part.get("functionCall").is_none(),
-            "first part must NOT be functionCall after functionResponse; got:\n{}", text);
+        assert!(
+            first_part.get("text").is_some(),
+            "first part must carry text after functionResponse; got:\n{}",
+            text
+        );
+        assert!(
+            first_part.get("functionCall").is_none(),
+            "first part must NOT be functionCall after functionResponse; got:\n{}",
+            text
+        );
         // finishMessage is only emitted on the function-call branch; absence here
         // confirms the loop-terminating branch rendered.
-        assert!(json["candidates"][0].get("finishMessage").is_none(),
-            "finishMessage must be absent on the text-response branch; got:\n{}", text);
+        assert!(
+            json["candidates"][0].get("finishMessage").is_none(),
+            "finishMessage must be absent on the text-response branch; got:\n{}",
+            text
+        );
     }
 
     /// VM-009 / Gemini (regression guard): with tools and no functionResponse,
@@ -1025,15 +1321,22 @@ mod tests {
             "contents": [{"role": "user", "parts": [{"text": "Weather?"}]}],
             "tools": [{"functionDeclarations": [{"name": "get_weather", "parameters": {}}]}]
         }"#;
-        let resp = app.oneshot(
-            Request::builder().method("POST")
-                .uri("/v1beta/models/gemini-2.5-flash:generateContent")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/models/gemini-2.5-flash:generateContent")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let text = String::from_utf8(drain_body(resp).await).unwrap();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert!(json["candidates"][0]["content"]["parts"][0].get("functionCall").is_some());
+        assert!(json["candidates"][0]["content"]["parts"][0]
+            .get("functionCall")
+            .is_some());
     }
 
     // ─── VM-010: Tool-call responses must echo the caller's tool name ──────
@@ -1051,19 +1354,30 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "tools": [{"type": "function", "function": {"name": "canary_tool_a", "parameters": {}}}]
         }"#;
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
-        let json: serde_json::Value = serde_json::from_str(
-            &String::from_utf8(drain_body(resp).await).unwrap()
-        ).unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&String::from_utf8(drain_body(resp).await).unwrap()).unwrap();
         let tc = &json["choices"][0]["message"]["tool_calls"][0];
-        assert_eq!(tc["function"]["name"], "canary_tool_a",
-            "OpenAI response must echo caller's tool name; got: {}", tc);
-        assert_eq!(tc["function"]["arguments"], "{}",
-            "OpenAI args should default to empty object; got: {}", tc);
+        assert_eq!(
+            tc["function"]["name"], "canary_tool_a",
+            "OpenAI response must echo caller's tool name; got: {}",
+            tc
+        );
+        assert_eq!(
+            tc["function"]["arguments"], "{}",
+            "OpenAI args should default to empty object; got: {}",
+            tc
+        );
     }
 
     /// VM-010 / OpenAI streaming: same — the streaming tool_calls frame
@@ -1077,17 +1391,29 @@ mod tests {
             "stream": true,
             "tools": [{"type": "function", "function": {"name": "canary_tool_s", "parameters": {}}}]
         }"#;
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let text = String::from_utf8(drain_body(resp).await).unwrap();
         // Find the tool_calls frame and assert it carries the caller's name.
-        assert!(text.contains("\"name\":\"canary_tool_s\""),
-            "OpenAI streaming tool_calls must echo caller's name; got:\n{}", text);
-        assert!(!text.contains("\"name\":\"get_weather\""),
-            "OpenAI streaming must not emit the hardcoded demo name; got:\n{}", text);
+        assert!(
+            text.contains("\"name\":\"canary_tool_s\""),
+            "OpenAI streaming tool_calls must echo caller's name; got:\n{}",
+            text
+        );
+        assert!(
+            !text.contains("\"name\":\"get_weather\""),
+            "OpenAI streaming must not emit the hardcoded demo name; got:\n{}",
+            text
+        );
     }
 
     /// VM-010 / Anthropic non-streaming (regression guard).
@@ -1099,14 +1425,19 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "tools": [{"name": "canary_tool_b", "description": "x", "input_schema": {"type": "object"}}]
         }"#;
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
-        let json: serde_json::Value = serde_json::from_str(
-            &String::from_utf8(drain_body(resp).await).unwrap()
-        ).unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&String::from_utf8(drain_body(resp).await).unwrap()).unwrap();
         assert_eq!(json["content"][0]["type"], "tool_use");
         assert_eq!(json["content"][0]["name"], "canary_tool_b");
     }
@@ -1119,15 +1450,19 @@ mod tests {
             "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
             "tools": [{"functionDeclarations": [{"name": "canary_tool_c", "parameters": {"type":"OBJECT"}}]}]
         }"#;
-        let resp = app.oneshot(
-            Request::builder().method("POST")
-                .uri("/v1beta/models/gemini-2.5-flash:generateContent")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
-        let json: serde_json::Value = serde_json::from_str(
-            &String::from_utf8(drain_body(resp).await).unwrap()
-        ).unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/models/gemini-2.5-flash:generateContent")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&String::from_utf8(drain_body(resp).await).unwrap()).unwrap();
         let fc = &json["candidates"][0]["content"]["parts"][0]["functionCall"];
         assert_eq!(fc["name"], "canary_tool_c");
     }
@@ -1147,7 +1482,9 @@ mod tests {
     fn assert_data_frames_are_single_line_json(body: &str, label: &str) {
         let mut frame_count = 0;
         for line in body.lines() {
-            let Some(payload) = line.strip_prefix("data: ") else { continue };
+            let Some(payload) = line.strip_prefix("data: ") else {
+                continue;
+            };
             if payload.is_empty() || payload == "[DONE]" {
                 // Empty data: is a malformed frame (the original Gemini bug).
                 panic!("{label}: empty 'data:' line found — indicates broken multi-line frame");
@@ -1158,12 +1495,16 @@ mod tests {
                     "{label}: data frame must be valid JSON; parse error: {e}\nframe: {payload}\nfull body:\n{body}"
                 ));
             // Must contain no embedded newlines (single-line per SSE spec).
-            assert!(!payload.contains('\n'),
-                "{label}: data frame must be single-line; got embedded \\n in:\n{payload}");
+            assert!(
+                !payload.contains('\n'),
+                "{label}: data frame must be single-line; got embedded \\n in:\n{payload}"
+            );
             frame_count += 1;
         }
-        assert!(frame_count >= 1,
-            "{label}: expected at least one data: frame; got 0. body:\n{body}");
+        assert!(
+            frame_count >= 1,
+            "{label}: expected at least one data: frame; got 0. body:\n{body}"
+        );
     }
 
     /// VM-011 / Gemini: streaming with tools must not emit multi-line JSON.
@@ -1174,19 +1515,27 @@ mod tests {
             "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
             "tools": [{"functionDeclarations": [{"name": "canary_t", "parameters": {"type":"OBJECT"}}]}]
         }"#;
-        let resp = app.oneshot(
-            Request::builder().method("POST")
-                .uri("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let text = String::from_utf8(drain_body(resp).await).unwrap();
         assert_data_frames_are_single_line_json(&text, "gemini stream+tools");
 
         // Also assert the functionCall echoes the caller's name (combined
         // VM-010 + VM-011 check for the streaming path).
-        assert!(text.contains("\"name\":\"canary_t\""),
-            "Gemini streaming tool_call must echo caller's name; got:\n{}", text);
+        assert!(
+            text.contains("\"name\":\"canary_t\""),
+            "Gemini streaming tool_call must echo caller's name; got:\n{}",
+            text
+        );
     }
 
     /// VM-011 / Anthropic: streaming with tools must emit typed tool_use
@@ -1201,31 +1550,41 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "tools": [{"name": "canary_t", "description": "x", "input_schema": {"type": "object"}}]
         }"#;
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let text = String::from_utf8(drain_body(resp).await).unwrap();
 
         // content_block_start's content_block must be tool_use, not text.
         assert!(
             text.contains("\"type\":\"tool_use\""),
-            "Anthropic streaming with tools must emit tool_use content block; got:\n{}", text
+            "Anthropic streaming with tools must emit tool_use content block; got:\n{}",
+            text
         );
         assert!(
             text.contains("\"name\":\"canary_t\""),
-            "tool_use block must echo caller's name; got:\n{}", text
+            "tool_use block must echo caller's name; got:\n{}",
+            text
         );
         // Deltas must be input_json_delta, not text_delta fragments of JSON body.
         assert!(
             text.contains("\"type\":\"input_json_delta\""),
-            "Anthropic streaming tool deltas must be input_json_delta; got:\n{}", text
+            "Anthropic streaming tool deltas must be input_json_delta; got:\n{}",
+            text
         );
         // stop_reason in message_delta must be tool_use.
         assert!(
             text.contains("\"stop_reason\":\"tool_use\""),
-            "message_delta must carry stop_reason=tool_use; got:\n{}", text
+            "message_delta must carry stop_reason=tool_use; got:\n{}",
+            text
         );
     }
 
@@ -1241,15 +1600,22 @@ mod tests {
             "stream": true,
             "tools": [{"type": "function", "function": {"name": "canary_t", "parameters": {}}}]
         }"#;
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let text = String::from_utf8(drain_body(resp).await).unwrap();
         // OpenAI's stream uses "data: ..." + "data: [DONE]". Skip the [DONE]
         // sentinel which is a valid OpenAI convention but not valid JSON.
-        let body_without_done: String = text.lines()
+        let body_without_done: String = text
+            .lines()
             .filter(|l| *l != "data: [DONE]")
             .collect::<Vec<_>>()
             .join("\n");
@@ -1267,11 +1633,14 @@ mod tests {
     /// Returns the configured Router ready for `.oneshot()`.
     async fn build_isolated_app(
         test_dir_name: &str,
-        provider_yamls: &[(&str, &str)],  // (file_name, yaml_body)
+        provider_yamls: &[(&str, &str)], // (file_name, yaml_body)
     ) -> (axum::Router, std::path::PathBuf) {
-        let dir = std::env::current_dir().unwrap()
+        let dir = std::env::current_dir()
+            .unwrap()
             .join(format!("target/test_isolated_e2e/{}", test_dir_name));
-        if dir.exists() { std::fs::remove_dir_all(&dir).unwrap(); }
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
         std::fs::create_dir_all(dir.join("providers")).unwrap();
         for (name, body) in provider_yamls {
             std::fs::write(dir.join("providers").join(name), body).unwrap();
@@ -1292,23 +1661,42 @@ mod tests {
     async fn test_isolated_models_endpoint_lists_only_user_providers() {
         let (app, dir) = build_isolated_app(
             "models_only_user",
-            &[("solo.yaml", "name: \"solo\"\nmatcher: \"^/solo$\"\nresponse_body: \"{}\"\n")],
-        ).await;
+            &[(
+                "solo.yaml",
+                "name: \"solo\"\nmatcher: \"^/solo$\"\nresponse_body: \"{}\"\n",
+            )],
+        )
+        .await;
 
-        let resp = app.oneshot(
-            Request::builder().uri("/v1/models").body(Body::empty()).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()
-        ).unwrap();
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
 
-        let ids: Vec<&str> = body["data"].as_array().unwrap()
+        let ids: Vec<&str> = body["data"]
+            .as_array()
+            .unwrap()
             .iter()
             .map(|m| m["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, vec!["solo"],
-            "isolated /v1/models must list only user providers; got {:?}", ids);
+        assert_eq!(
+            ids,
+            vec!["solo"],
+            "isolated /v1/models must list only user providers; got {:?}",
+            ids
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1319,17 +1707,30 @@ mod tests {
     async fn test_isolated_models_endpoint_empty_dir_returns_empty_list() {
         let (app, dir) = build_isolated_app("models_empty", &[]).await;
 
-        let resp = app.oneshot(
-            Request::builder().uri("/v1/models").body(Body::empty()).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()
-        ).unwrap();
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
 
         let list = body["data"].as_array().expect("data must be an array");
-        assert_eq!(list.len(), 0,
-            "isolated + empty dir must return an empty model list, not a fake gpt-4; got {:?}", list);
+        assert_eq!(
+            list.len(),
+            0,
+            "isolated + empty dir must return an empty model list, not a fake gpt-4; got {:?}",
+            list
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1338,23 +1739,41 @@ mod tests {
     /// includes the isolated-mode hint so users can diagnose quickly.
     #[tokio::test]
     async fn test_isolated_bundled_routes_404_with_helpful_message() {
-        let (app, dir) = build_isolated_app("bundled_404",
-            &[("solo.yaml", "name: \"solo\"\nmatcher: \"^/solo$\"\nresponse_body: \"{}\"\n")],
-        ).await;
+        let (app, dir) = build_isolated_app(
+            "bundled_404",
+            &[(
+                "solo.yaml",
+                "name: \"solo\"\nmatcher: \"^/solo$\"\nresponse_body: \"{}\"\n",
+            )],
+        )
+        .await;
 
         // /v1/chat/completions is a registered Axum route, but no provider
         // matches it in isolated mode (we only registered /solo).
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from("{}")).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let text = String::from_utf8(
-            axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()
-        ).unwrap();
-        assert!(text.contains("isolated mode"),
-            "404 body should mention isolated mode to help users diagnose; got: {}", text);
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            text.contains("isolated mode"),
+            "404 body should mention isolated mode to help users diagnose; got: {}",
+            text
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1362,20 +1781,33 @@ mod tests {
     /// (uses inline `response_body`) still serves successfully in isolated mode.
     #[tokio::test]
     async fn test_isolated_user_provider_serves_normally() {
-        let (app, dir) = build_isolated_app("user_serves",
-            &[("solo.yaml",
-               "name: \"solo\"\nmatcher: \"^/solo$\"\nresponse_body: '{\"hello\":\"world\"}'\n")],
-        ).await;
+        let (app, dir) = build_isolated_app(
+            "user_serves",
+            &[(
+                "solo.yaml",
+                "name: \"solo\"\nmatcher: \"^/solo$\"\nresponse_body: '{\"hello\":\"world\"}'\n",
+            )],
+        )
+        .await;
 
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/solo")
-                .header("content-type", "application/json")
-                .body(Body::from("{}")).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/solo")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()
-        ).unwrap();
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(body["hello"], "world");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1387,38 +1819,71 @@ mod tests {
     async fn test_non_isolated_404_message_unchanged() {
         let app = create_app(get_test_config(), None, get_test_registry()).await;
         // /unknown is not matched by the tiny test registry.
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/totally/unknown/path")
-                .header("content-type", "application/json")
-                .body(Body::from("{}")).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/totally/unknown/path")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let text = String::from_utf8(
-            axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()
-        ).unwrap();
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
         // Default-mode 404 should NOT say "isolated mode".
-        assert!(!text.contains("isolated mode"),
-            "default-mode 404 must not mention isolated mode; got: {}", text);
-        assert!(text.contains("/status"),
-            "404 should suggest /status for diagnosis; got: {}", text);
+        assert!(
+            !text.contains("isolated mode"),
+            "default-mode 404 must not mention isolated mode; got: {}",
+            text
+        );
+        assert!(
+            text.contains("/status"),
+            "404 should suggest /status for diagnosis; got: {}",
+            text
+        );
     }
 
     /// /status JSON exposes the isolated flag so users can self-diagnose.
     #[tokio::test]
     async fn test_isolated_status_endpoint_exposes_flag() {
-        let (app, dir) = build_isolated_app("status_flag",
-            &[("solo.yaml", "name: \"solo\"\nmatcher: \"^/solo$\"\nresponse_body: \"{}\"\n")],
-        ).await;
+        let (app, dir) = build_isolated_app(
+            "status_flag",
+            &[(
+                "solo.yaml",
+                "name: \"solo\"\nmatcher: \"^/solo$\"\nresponse_body: \"{}\"\n",
+            )],
+        )
+        .await;
 
-        let resp = app.oneshot(
-            Request::builder().uri("/status").body(Body::empty()).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()
-        ).unwrap();
-        assert_eq!(body["isolated"], serde_json::json!(true),
-            "/status must expose isolated=true so users can confirm runtime mode");
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            body["isolated"],
+            serde_json::json!(true),
+            "/status must expose isolated=true so users can confirm runtime mode"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1427,12 +1892,21 @@ mod tests {
     async fn test_default_mode_status_reports_isolated_false() {
         let config = get_test_config();
         let app = create_app(config, None, get_test_registry()).await;
-        let resp = app.oneshot(
-            Request::builder().uri("/status").body(Body::empty()).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let body: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()
-        ).unwrap();
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(body["isolated"], serde_json::json!(false));
     }
 
@@ -1453,11 +1927,17 @@ mod tests {
     /// Sends a /v1/responses request and returns the raw body.
     async fn post_responses(body: &'static str) -> String {
         let app = create_app(get_test_config(), None, get_embedded_registry()).await;
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri("/v1/responses")
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/responses")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         String::from_utf8(drain_body(resp).await).unwrap()
     }
@@ -1476,18 +1956,36 @@ mod tests {
     async fn test_vm012_responses_streaming_with_tools_emits_function_call() {
         let text = post_responses(RESPONSES_WITH_TOOLS_STREAM).await;
 
-        assert!(!text.contains("[[object]]"),
-            "streaming must not stringify the structured tool chunk; got:\n{}", text);
-        assert!(text.contains(r#""type":"function_call""#),
-            "stream must contain a function_call output item; got:\n{}", text);
-        assert!(text.contains("response.function_call_arguments.delta"),
-            "stream must emit function_call_arguments.delta; got:\n{}", text);
-        assert!(text.contains("response.function_call_arguments.done"),
-            "stream must emit function_call_arguments.done; got:\n{}", text);
-        assert!(!text.contains("response.output_text.delta"),
-            "tool-mode stream must not emit text deltas; got:\n{}", text);
-        assert!(text.contains(r#""name":"get_weather""#),
-            "the caller's tool name must be echoed back; got:\n{}", text);
+        assert!(
+            !text.contains("[[object]]"),
+            "streaming must not stringify the structured tool chunk; got:\n{}",
+            text
+        );
+        assert!(
+            text.contains(r#""type":"function_call""#),
+            "stream must contain a function_call output item; got:\n{}",
+            text
+        );
+        assert!(
+            text.contains("response.function_call_arguments.delta"),
+            "stream must emit function_call_arguments.delta; got:\n{}",
+            text
+        );
+        assert!(
+            text.contains("response.function_call_arguments.done"),
+            "stream must emit function_call_arguments.done; got:\n{}",
+            text
+        );
+        assert!(
+            !text.contains("response.output_text.delta"),
+            "tool-mode stream must not emit text deltas; got:\n{}",
+            text
+        );
+        assert!(
+            text.contains(r#""name":"get_weather""#),
+            "the caller's tool name must be echoed back; got:\n{}",
+            text
+        );
     }
 
     /// A client building the final item from lifecycle events needs
@@ -1497,38 +1995,59 @@ mod tests {
     async fn test_vm012_responses_streaming_tool_call_emits_output_item_done() {
         let text = post_responses(RESPONSES_WITH_TOOLS_STREAM).await;
 
-        let done_at = text.find("response.output_item.done")
+        let done_at = text
+            .find("response.output_item.done")
             .unwrap_or_else(|| panic!("missing output_item.done; got:\n{}", text));
-        let completed_at = text.find("response.completed")
+        let completed_at = text
+            .find("response.completed")
             .unwrap_or_else(|| panic!("missing response.completed; got:\n{}", text));
-        assert!(done_at < completed_at,
-            "output_item.done must precede response.completed; got:\n{}", text);
+        assert!(
+            done_at < completed_at,
+            "output_item.done must precede response.completed; got:\n{}",
+            text
+        );
 
         // function_call_arguments.done must carry `name`: without it a client
         // cannot tell which function to invoke.
-        let done_line = text.lines()
+        let done_line = text
+            .lines()
             .find(|l| l.contains("response.function_call_arguments.done") && l.starts_with("data:"))
             .unwrap_or_else(|| panic!("no data line for arguments.done; got:\n{}", text));
-        assert!(done_line.contains(r#""name":"get_weather""#),
-            "function_call_arguments.done must include the function name; got:\n{}", done_line);
+        assert!(
+            done_line.contains(r#""name":"get_weather""#),
+            "function_call_arguments.done must include the function name; got:\n{}",
+            done_line
+        );
     }
 
     /// Regression guard: without `tools`, streaming must still be plain text.
     /// The fix must not turn every stream into a tool call.
     #[tokio::test]
     async fn test_vm012_responses_streaming_without_tools_still_streams_text() {
-        let text = post_responses(r#"{
+        let text = post_responses(
+            r#"{
             "model": "gpt-4o-mini",
             "stream": true,
             "input": [{"role": "user", "content": "hello"}]
-        }"#).await;
+        }"#,
+        )
+        .await;
 
-        assert!(text.contains("response.output_text.delta"),
-            "text mode must emit output_text deltas; got:\n{}", text);
-        assert!(!text.contains(r#""type":"function_call""#),
-            "no tools in request => no function_call; got:\n{}", text);
-        assert!(text.contains("response.content_part.added"),
-            "text mode must still open a content part; got:\n{}", text);
+        assert!(
+            text.contains("response.output_text.delta"),
+            "text mode must emit output_text deltas; got:\n{}",
+            text
+        );
+        assert!(
+            !text.contains(r#""type":"function_call""#),
+            "no tools in request => no function_call; got:\n{}",
+            text
+        );
+        assert!(
+            text.contains("response.content_part.added"),
+            "text mode must still open a content part; got:\n{}",
+            text
+        );
     }
 
     /// Agentic loop termination, streaming: a `function_call_output` item in
@@ -1547,12 +2066,21 @@ mod tests {
             "tools": [{"type": "function", "name": "get_weather", "parameters": {}}]
         }"#).await;
 
-        assert!(!text.contains(r#""type":"function_call""#),
-            "must not call the tool again after a tool result; got:\n{}", text);
-        assert!(text.contains("response.output_text.delta"),
-            "must synthesize text after a tool result; got:\n{}", text);
-        assert!(!text.contains("[[object]]"),
-            "termination must be real text, not a stringified chunk; got:\n{}", text);
+        assert!(
+            !text.contains(r#""type":"function_call""#),
+            "must not call the tool again after a tool result; got:\n{}",
+            text
+        );
+        assert!(
+            text.contains("response.output_text.delta"),
+            "must synthesize text after a tool result; got:\n{}",
+            text
+        );
+        assert!(
+            !text.contains("[[object]]"),
+            "termination must be real text, not a stringified chunk; got:\n{}",
+            text
+        );
     }
 
     /// Agentic loop termination, non-streaming. This path branched on the
@@ -1572,27 +2100,43 @@ mod tests {
 
         let json: serde_json::Value = serde_json::from_str(&text)
             .unwrap_or_else(|e| panic!("invalid JSON ({}); got:\n{}", e, text));
-        let kinds: Vec<&str> = json["output"].as_array().unwrap().iter()
-            .filter_map(|o| o["type"].as_str()).collect();
-        assert!(!kinds.contains(&"function_call"),
-            "must not call the tool again after a tool result; got:\n{}", text);
-        assert!(kinds.contains(&"message"),
-            "must return a message after a tool result; got:\n{}", text);
+        let kinds: Vec<&str> = json["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["type"].as_str())
+            .collect();
+        assert!(
+            !kinds.contains(&"function_call"),
+            "must not call the tool again after a tool result; got:\n{}",
+            text
+        );
+        assert!(
+            kinds.contains(&"message"),
+            "must return a message after a tool result; got:\n{}",
+            text
+        );
     }
 
     /// Regression guard: with `tools` and no tool result, non-streaming must
     /// still return a function_call.
     #[tokio::test]
     async fn test_vm012_responses_tools_without_result_still_returns_function_call() {
-        let text = post_responses(r#"{
+        let text = post_responses(
+            r#"{
             "model": "gpt-4o-mini",
             "input": [{"role": "user", "content": "What is the weather?"}],
             "tools": [{"type": "function", "name": "get_weather", "parameters": {}}]
-        }"#).await;
+        }"#,
+        )
+        .await;
 
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(json["output"][0]["type"], "function_call",
-            "tools without a result must still produce a function_call; got:\n{}", text);
+        assert_eq!(
+            json["output"][0]["type"], "function_call",
+            "tools without a result must still produce a function_call; got:\n{}",
+            text
+        );
     }
 
     /// The Responses API accepts `input` as a bare string as well as an array.
@@ -1601,40 +2145,65 @@ mod tests {
     /// covered because all four templates do the same detection.
     #[tokio::test]
     async fn test_vm012_responses_accepts_string_input_with_tools() {
-        let text = post_responses(r#"{
+        let text = post_responses(
+            r#"{
             "model": "gpt-4o-mini",
             "input": "What is the weather?",
             "tools": [{"type": "function", "name": "get_weather", "parameters": {}}]
-        }"#).await;
-        let json: serde_json::Value = serde_json::from_str(&text)
-            .unwrap_or_else(|e| panic!("string input must render valid JSON ({}); got:\n{}", e, text));
-        assert_eq!(json["output"][0]["type"], "function_call",
-            "string input with tools must still produce a function_call; got:\n{}", text);
+        }"#,
+        )
+        .await;
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| {
+            panic!(
+                "string input must render valid JSON ({}); got:\n{}",
+                e, text
+            )
+        });
+        assert_eq!(
+            json["output"][0]["type"], "function_call",
+            "string input with tools must still produce a function_call; got:\n{}",
+            text
+        );
 
-        let stream = post_responses(r#"{
+        let stream = post_responses(
+            r#"{
             "model": "gpt-4o-mini",
             "stream": true,
             "input": "What is the weather?",
             "tools": [{"type": "function", "name": "get_weather", "parameters": {}}]
-        }"#).await;
-        assert!(stream.contains("response.function_call_arguments.done"),
-            "string input must stream a function call, not error; got:\n{}", stream);
+        }"#,
+        )
+        .await;
+        assert!(
+            stream.contains("response.function_call_arguments.done"),
+            "string input must stream a function call, not error; got:\n{}",
+            stream
+        );
     }
 
     /// An empty `tools` array is not a tool request. Guards against treating
     /// `"tools": []` as truthy and emitting a spurious function call.
     #[tokio::test]
     async fn test_vm012_responses_empty_tools_array_streams_text() {
-        let text = post_responses(r#"{
+        let text = post_responses(
+            r#"{
             "model": "gpt-4o-mini",
             "stream": true,
             "input": [{"role": "user", "content": "hello"}],
             "tools": []
-        }"#).await;
-        assert!(!text.contains(r#""type":"function_call""#),
-            "empty tools array must not produce a function_call; got:\n{}", text);
-        assert!(text.contains("response.output_text.delta"),
-            "empty tools array must stream text; got:\n{}", text);
+        }"#,
+        )
+        .await;
+        assert!(
+            !text.contains(r#""type":"function_call""#),
+            "empty tools array must not produce a function_call; got:\n{}",
+            text
+        );
+        assert!(
+            text.contains("response.output_text.delta"),
+            "empty tools array must stream text; got:\n{}",
+            text
+        );
     }
 
     // ---------------------------------------------------------------------
@@ -1654,11 +2223,17 @@ mod tests {
     /// POSTs to an arbitrary path and returns the raw body.
     async fn post_path(uri: &'static str, body: &'static str) -> String {
         let app = create_app(get_test_config(), None, get_embedded_registry()).await;
-        let resp = app.oneshot(
-            Request::builder().method("POST").uri(uri)
-                .header("content-type", "application/json")
-                .body(Body::from(body)).unwrap()
-        ).await.unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "{} should return 200", uri);
         String::from_utf8(drain_body(resp).await).unwrap()
     }
@@ -1688,10 +2263,16 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(text)
             .unwrap_or_else(|e| panic!("{}: invalid JSON ({}); got:\n{}", who, e, text));
         let choice = &json["choices"][0];
-        assert_eq!(choice["finish_reason"], "tool_calls",
-            "{}: finish_reason must be tool_calls; got:\n{}", who, text);
-        assert_eq!(choice["message"]["tool_calls"][0]["function"]["name"], "get_weather",
-            "{}: must echo the caller's tool name; got:\n{}", who, text);
+        assert_eq!(
+            choice["finish_reason"], "tool_calls",
+            "{}: finish_reason must be tool_calls; got:\n{}",
+            who, text
+        );
+        assert_eq!(
+            choice["message"]["tool_calls"][0]["function"]["name"], "get_weather",
+            "{}: must echo the caller's tool name; got:\n{}",
+            who, text
+        );
     }
 
     /// Asserts a chat.completion body terminated the loop with plain text.
@@ -1699,13 +2280,24 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(text)
             .unwrap_or_else(|e| panic!("{}: invalid JSON ({}); got:\n{}", who, e, text));
         let choice = &json["choices"][0];
-        assert_eq!(choice["finish_reason"], "stop",
-            "{}: must stop after a tool result; got:\n{}", who, text);
-        assert!(choice["message"].get("tool_calls").is_none()
+        assert_eq!(
+            choice["finish_reason"], "stop",
+            "{}: must stop after a tool result; got:\n{}",
+            who, text
+        );
+        assert!(
+            choice["message"].get("tool_calls").is_none()
                 || choice["message"]["tool_calls"].is_null(),
-            "{}: must not call the tool again after a result; got:\n{}", who, text);
-        assert!(choice["message"]["content"].as_str().is_some(),
-            "{}: must synthesize text after a tool result; got:\n{}", who, text);
+            "{}: must not call the tool again after a result; got:\n{}",
+            who,
+            text
+        );
+        assert!(
+            choice["message"]["content"].as_str().is_some(),
+            "{}: must synthesize text after a tool result; got:\n{}",
+            who,
+            text
+        );
     }
 
     #[tokio::test]
@@ -1730,8 +2322,11 @@ mod tests {
         assert_tool_call(&text, "groq");
 
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert!(json["usage"].get("queue_time").is_some(),
-            "groq tool response must keep its usage shape; got:\n{}", text);
+        assert!(
+            json["usage"].get("queue_time").is_some(),
+            "groq tool response must keep its usage shape; got:\n{}",
+            text
+        );
         assert_eq!(json["system_fingerprint"], "fp_mock_groq");
 
         assert_terminated(&post_path(uri, COMPAT_TOOL_RESULT_BODY).await, "groq");
@@ -1746,10 +2341,16 @@ mod tests {
         assert_tool_call(&text, "openrouter");
 
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(json["provider"], "MockProvider",
-            "openrouter tool response must keep `provider`; got:\n{}", text);
-        assert!(json["usage"].get("total_cost").is_some(),
-            "openrouter tool response must keep total_cost; got:\n{}", text);
+        assert_eq!(
+            json["provider"], "MockProvider",
+            "openrouter tool response must keep `provider`; got:\n{}",
+            text
+        );
+        assert!(
+            json["usage"].get("total_cost").is_some(),
+            "openrouter tool response must keep total_cost; got:\n{}",
+            text
+        );
 
         assert_terminated(&post_path(uri, COMPAT_TOOL_RESULT_BODY).await, "openrouter");
     }
@@ -1759,35 +2360,55 @@ mod tests {
     /// is stringified as "[[object]]" — the same defect as issue #8.
     #[tokio::test]
     async fn test_vm013_compat_streaming_emits_tool_calls_delta() {
-        let text = post_path("/openai/deployments/gpt-4/chat/completions", r#"{
+        let text = post_path(
+            "/openai/deployments/gpt-4/chat/completions",
+            r#"{
             "model": "gpt-4",
             "stream": true,
             "messages": [{"role": "user", "content": "What is the weather?"}],
             "tools": [{"type": "function", "function": {
                 "name": "get_weather", "parameters": {}}}]
-        }"#).await;
+        }"#,
+        )
+        .await;
 
-        assert!(!text.contains("[[object]]"),
-            "structured chunk must not be stringified; got:\n{}", text);
-        assert!(text.contains(r#""tool_calls""#),
-            "stream must carry a tool_calls delta; got:\n{}", text);
-        assert!(text.contains(r#""name":"get_weather""#),
-            "stream must echo the caller's tool name; got:\n{}", text);
+        assert!(
+            !text.contains("[[object]]"),
+            "structured chunk must not be stringified; got:\n{}",
+            text
+        );
+        assert!(
+            text.contains(r#""tool_calls""#),
+            "stream must carry a tool_calls delta; got:\n{}",
+            text
+        );
+        assert!(
+            text.contains(r#""name":"get_weather""#),
+            "stream must echo the caller's tool name; got:\n{}",
+            text
+        );
     }
 
     /// Regression guard: without tools these providers must still echo text.
     #[tokio::test]
     async fn test_vm013_compat_without_tools_still_returns_text() {
-        let text = post_path("/v1/mistral/chat/completions", r#"{
+        let text = post_path(
+            "/v1/mistral/chat/completions",
+            r#"{
             "model": "mistral-medium",
             "messages": [{"role": "user", "content": "hello"}]
-        }"#).await;
+        }"#,
+        )
+        .await;
 
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(json["choices"][0]["finish_reason"], "stop");
-        assert!(json["choices"][0]["message"].get("tool_calls").is_none()
+        assert!(
+            json["choices"][0]["message"].get("tool_calls").is_none()
                 || json["choices"][0]["message"]["tool_calls"].is_null(),
-            "no tools in request => no tool_calls; got:\n{}", text);
+            "no tools in request => no tool_calls; got:\n{}",
+            text
+        );
     }
 
     /// Real OpenAI keeps the response id stable for the life of a stream, and
@@ -1798,25 +2419,35 @@ mod tests {
     async fn test_vm012_responses_stream_ids_are_stable_across_events() {
         let text = post_responses(RESPONSES_WITH_TOOLS_STREAM).await;
 
-        let ids: std::collections::HashSet<&str> = text.match_indices("\"id\":\"resp_")
+        let ids: std::collections::HashSet<&str> = text
+            .match_indices("\"id\":\"resp_")
             .map(|(i, _)| {
                 let start = i + "\"id\":\"".len();
                 let rest = &text[start..];
                 &rest[..rest.find('"').unwrap()]
             })
             .collect();
-        assert_eq!(ids.len(), 1,
+        assert_eq!(
+            ids.len(),
+            1,
             "response id must be identical in every event of one stream, found {:?}; got:\n{}",
-            ids, text);
+            ids,
+            text
+        );
 
-        let item_ids: std::collections::HashSet<&str> = text.match_indices("\"item_id\":\"")
+        let item_ids: std::collections::HashSet<&str> = text
+            .match_indices("\"item_id\":\"")
             .map(|(i, _)| {
                 let start = i + "\"item_id\":\"".len();
                 let rest = &text[start..];
                 &rest[..rest.find('"').unwrap()]
             })
             .collect();
-        assert!(item_ids.len() <= 1,
-            "function call item_id must be stable, found {:?}; got:\n{}", item_ids, text);
+        assert!(
+            item_ids.len() <= 1,
+            "function call item_id must be stable, found {:?}; got:\n{}",
+            item_ids,
+            text
+        );
     }
 }
