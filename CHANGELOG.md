@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Added
+- OpenAI Responses API WebSocket mode (`GET /v1/responses`) built on `tokio-tungstenite` over Hyper upgrades with path-based multi-provider WebSocket routing, RFC 6455 handshake validation, `permessage-deflate` rejection, `TCP_NODELAY`, `max_body_mb` frame/message limits, and graceful shutdown task tracking (`WsShutdown`, `MockServer::active_ws_connections`).
+- Provider schema field `websocket.warmup_template` (`config/providers/openai_responses.yaml`) and computed warm-up (`generate: false`) input token estimation in `openai/responses_stream/warmup.j2`.
+- Declarative YAML scenario definitions (`scenarios.definitions` and `scenarios.fallback_to_provider`) supporting `response_model`, `input_tokens`/`output_tokens` overrides, standalone `error` events, terminal `response.failed` outcomes (`stop.j2`), `delta_delay_ms` pacing, `last_user`/`first_user`/`static` text sources, UTF-8-safe fixed-width `chunk_chars` splitting, and transport fault primitives (`stop_after_deltas`, `turn_action: "hang" | "drop"`, `fragment_event` / `fragment_count`, and `split_writes`)—wiring all 10 scenarios (`default`, `fail`, `error`, `slow`, `echo`, `recall`, `hang`, `drop`, `fragmented`, `split`) in `config/providers/openai_responses.yaml`.
+- Pre-upgrade HTTP status/scenario rejection (`X-Mock-Status`, `?chaos_status=`, `X-Vidai-Scenario: error`) with OpenAI error JSON and `Retry-After: 2` on `429`/`503` (`response_headers`), plus RFC 6455 handshake validation returning `426 Upgrade Required` (`Sec-WebSocket-Version: 13`) on unsupported versions, `400 Bad Request` on missing/invalid handshake headers, and `405 Method Not Allowed` on plain `GET /v1/responses` with zero leaked tasks.
+- Concurrent WebSocket read/stream loop via `tokio::select!` with immediate `Ping`/`Close`/`response.cancel` handling, preemptible `ActiveTurnState::Hung` state, FIFO `response.create` queueing, nested `response: { ... }` payload normalization, bounded per-socket `response_id` retention (`MAX_STORED_TURNS`) and `first_user_text` capture across all valid `input` shapes, and shared scenario/streaming execution via `scenario::prepare` and `handlers::prepare_provider_stream`.
+- Wire-level, unit, and integration tests covering all 10 WebSocket scenarios, `SocketStream` 1-byte write chunking, RFC 6455 multi-fragment frames with interleaved `Ping`, and handshake rejections, alongside scenario/handshake documentation in `README.md` and `mkdocs/docs/providers/openai.md`.
+
+### Changed
+- `openai/responses.json.j2`, `openai/responses_stream/start.j2`, `stop.j2`, and `warmup.j2` read `model` and `input_tokens` from context so `request_mapping` and scenarios can customize dated model names and per-turn token usage.
+- Unknown WebSocket client message types are ignored (logged at debug) rather than emitting `error` frames, and `previous_response_id` chaining no longer carries over `instructions`, `tools`, or `model`.
+
 ## [0.4.0] - 2026-10-27
 ### Changed
 - Responses report the model the client asked for (body `model`, or the

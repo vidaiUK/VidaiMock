@@ -52,6 +52,11 @@ impl Replacer {
         // 2. Request Data
         if let Some(json) = request_json {
             context.insert("json", json);
+            if let Some(input) = json.get("input") {
+                if let Some(last) = extract_last_user_text(input) {
+                    context.insert("last_user_text", &last);
+                }
+            }
         }
         context.insert("headers", headers);
         context.insert("query", query_params);
@@ -156,4 +161,64 @@ pub fn filler_text(n: u64) -> String {
     }
     out.push('.');
     out
+}
+
+fn extract_item_user_text(item: &Value) -> Option<String> {
+    let item_type = item.get("type").and_then(Value::as_str);
+    let role = item.get("role").and_then(Value::as_str);
+    if role == Some("user") {
+        let content = item.get("content")?;
+        return match content {
+            Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+            Value::Array(parts) => {
+                let collected: Vec<&str> = parts
+                    .iter()
+                    .filter_map(|p| {
+                        let pt = p.get("type").and_then(Value::as_str);
+                        if matches!(pt, None | Some("input_text") | Some("text")) {
+                            p.get("text")
+                                .and_then(Value::as_str)
+                                .filter(|t| !t.trim().is_empty())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if collected.is_empty() {
+                    None
+                } else {
+                    Some(collected.join("\n"))
+                }
+            }
+            _ => None,
+        };
+    }
+    if item_type == Some("input_text") {
+        return item
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_string);
+    }
+    None
+}
+
+/// Extract the first user-authored text entry across all valid OpenAI Responses `input` shapes
+/// without allocating intermediate vectors for remaining turns.
+pub(crate) fn extract_first_user_text(input: &Value) -> Option<String> {
+    match input {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Array(items) => items.iter().find_map(extract_item_user_text),
+        _ => None,
+    }
+}
+
+/// Extract the latest user-authored text entry across all valid OpenAI Responses `input` shapes
+/// without allocating intermediate vectors for earlier turns.
+pub(crate) fn extract_last_user_text(input: &Value) -> Option<String> {
+    match input {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Array(items) => items.iter().rev().find_map(extract_item_user_text),
+        _ => None,
+    }
 }

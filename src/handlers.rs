@@ -41,6 +41,7 @@ use crate::provider::{ProviderConfig, ProviderRegistry};
 pub struct AppState {
     pub config: Arc<AppConfig>,
     pub registry: Arc<crate::provider::ProviderRegistry>,
+    pub ws_shutdown: crate::websocket::WsShutdown,
 }
 
 /// Apply configured latency delay for realistic simulation mode
@@ -135,6 +136,7 @@ pub(crate) enum StatusSource {
 ///   3. ?chaos_status query param (server-controlled via URL)
 ///   4. Provider status_code config (static or Tera-rendered)
 ///   5. Default 200
+///
 /// Returns `(status, source)` so callers can distinguish default vs override.
 pub(crate) fn resolve_status_code(
     chaos: ChaosOutcome,
@@ -208,24 +210,38 @@ pub async fn mock_handler(Extension(state): Extension<Arc<AppState>>, req: Reque
         .await
         .map(|u| u.0)
         .unwrap_or_else(|_| parts.uri.clone());
-    let query_params = Query::<HashMap<String, String>>::from_request_parts(&mut parts, &())
-        .await
-        .map(|q| q.0)
-        .unwrap_or_default();
+    let query_params =
+        match Query::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await {
+            Ok(q) => q.0,
+            Err(rejection) => return rejection.into_response(),
+        };
     let path = uri.path().to_string();
     let method = parts.method.clone();
     let headers = parts.headers.clone();
 
-    if let Some(provider) = state.registry.find_provider_for(&path, method.as_str()) {
-        if crate::websocket::should_handle_websocket(provider, &method, &headers) {
+    if let Some(ws_provider) = state.registry.find_ws_provider(&path) {
+        if crate::websocket::has_ws_upgrade_headers(&headers) {
             return crate::websocket::handle_upgrade(
                 state.clone(),
-                provider.clone(),
+                ws_provider.clone(),
                 parts,
                 &path,
                 query_params,
             )
             .await;
+        }
+        if method == axum::http::Method::GET
+            && state
+                .registry
+                .find_provider_for(&path, method.as_str())
+                .is_none()
+        {
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(axum::http::header::ALLOW, "POST")],
+                "Method Not Allowed",
+            )
+                .into_response();
         }
     }
 
@@ -296,11 +312,44 @@ pub async fn mock_handler(Extension(state): Extension<Arc<AppState>>, req: Reque
         // Process request_mapping: Extract variables using Tera (e.g. prompt extraction)
         apply_request_mapping(provider, &state.registry, &mut context);
 
-        if let Some(id) =
-            crate::scenario::requested_id(provider, &state.registry, &headers, &context)
-        {
-            return crate::scenario::respond(&state, provider, &mut context, &id, false, &headers)
+        match crate::scenario::resolve_match(provider, &state.registry, &headers, &context) {
+            Some(crate::scenario::ScenarioMatch::File(id)) => {
+                return crate::scenario::respond(
+                    &state,
+                    provider,
+                    &mut context,
+                    &id,
+                    false,
+                    &headers,
+                )
                 .await;
+            }
+            Some(crate::scenario::ScenarioMatch::Definition(id, def)) => {
+                crate::scenario::apply_definition_overrides(
+                    &id,
+                    &def,
+                    &state.registry,
+                    &mut context,
+                );
+                if def.outcome.as_deref() == Some("error") {
+                    let (status, err_body) =
+                        crate::scenario::render_definition_error(&def, &state.registry, &context);
+                    let mut response = Response::new(axum::body::Body::from(err_body));
+                    *response.status_mut() = status;
+                    response.headers_mut().insert(
+                        axum::http::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    apply_response_headers(
+                        response.headers_mut(),
+                        provider,
+                        &state.registry,
+                        &context,
+                    );
+                    return response.into_response();
+                }
+            }
+            None => {}
         }
 
         // Resolve status first so we know whether to render error_template or response_template.
@@ -446,6 +495,456 @@ pub async fn models_handler(
         .unwrap()
 }
 
+/// Transport-neutral plan for a provider stream (before SSE / AWS / WebSocket framing).
+pub(crate) enum StreamPlan {
+    Scenario(crate::scenario::ScenarioPlan),
+    Provider(Box<ProviderStreamPlan>),
+    Error {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: String,
+    },
+    Malformed,
+}
+
+/// One paced tick yielded by [`ProviderStreamPlan::into_raw_ticks`].
+pub(crate) enum RawTick {
+    Data {
+        raw: String,
+        event_name: Option<String>,
+    },
+    Empty,
+    Disconnect,
+    Hang,
+    DropAbrupt,
+}
+
+/// Prepared non-scenario provider stream over lifecycle ticks (`on_start`, `chunks`, `on_stop`).
+pub(crate) struct ProviderStreamPlan {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub chunks: Vec<Value>,
+    pub context: tera::Context,
+    pub lifecycle: Option<crate::provider::StreamLifecycle>,
+    pub stream_fmt: Option<String>,
+    pub encoding: String,
+    pub aws_mode: crate::aws_event_stream::AwsPayload,
+    pub is_raw_frame: bool,
+    pub trickle_ms: u64,
+    pub delta_delay_ms: Option<u64>,
+    pub disconnect_pct: f64,
+    pub stop_after_deltas: Option<usize>,
+    pub turn_action: Option<String>,
+    pub split_writes: bool,
+    pub fragment_event: Option<String>,
+    pub fragment_count: usize,
+}
+
+impl ProviderStreamPlan {
+    /// Emit lifecycle events (`on_start`, chunk events, `on_stop`) on the configured trickle cadence.
+    pub(crate) fn into_raw_ticks(
+        self,
+        state: Arc<AppState>,
+    ) -> impl futures::Stream<Item = RawTick> + Send {
+        let state_tuple = (
+            0usize,
+            self.chunks,
+            self.context,
+            self.lifecycle,
+            state,
+            self.trickle_ms,
+            self.delta_delay_ms,
+            self.disconnect_pct,
+            self.stream_fmt,
+            self.encoding,
+            self.stop_after_deltas,
+            self.turn_action,
+        );
+        stream::unfold(
+            state_tuple,
+            move |(
+                idx,
+                chunks,
+                mut ctx,
+                lifecycle,
+                state,
+                trickle_ms,
+                delta_delay_ms,
+                disconnect_pct,
+                stream_fmt,
+                encoding,
+                stop_after_deltas,
+                turn_action,
+            )| async move {
+                if disconnect_pct > 0.0 && rand::rng().random_bool(disconnect_pct / 100.0) {
+                    return Some((
+                        RawTick::Disconnect,
+                        (
+                            chunks.len() + 2,
+                            chunks,
+                            ctx,
+                            lifecycle,
+                            state,
+                            trickle_ms,
+                            delta_delay_ms,
+                            disconnect_pct,
+                            stream_fmt,
+                            encoding,
+                            stop_after_deltas,
+                            turn_action,
+                        ),
+                    ));
+                }
+                // + 1 is necessary here in order to return DONE
+                if idx > chunks.len() + 1 {
+                    return None;
+                }
+
+                // Trigger configured fault action once `stop_after_deltas` deltas have emitted
+                // (or at the stop tick if chunks were exhausted sooner).
+                let hit_delta_cap = stop_after_deltas.is_some_and(|cap| idx > cap);
+                if hit_delta_cap || idx > chunks.len() {
+                    match turn_action.as_deref() {
+                        Some("hang") => {
+                            return Some((
+                                RawTick::Hang,
+                                (
+                                    chunks.len() + 2,
+                                    chunks,
+                                    ctx,
+                                    lifecycle,
+                                    state,
+                                    trickle_ms,
+                                    delta_delay_ms,
+                                    disconnect_pct,
+                                    stream_fmt,
+                                    encoding,
+                                    stop_after_deltas,
+                                    turn_action,
+                                ),
+                            ));
+                        }
+                        Some("drop") => {
+                            return Some((
+                                RawTick::DropAbrupt,
+                                (
+                                    chunks.len() + 2,
+                                    chunks,
+                                    ctx,
+                                    lifecycle,
+                                    state,
+                                    trickle_ms,
+                                    delta_delay_ms,
+                                    disconnect_pct,
+                                    stream_fmt,
+                                    encoding,
+                                    stop_after_deltas,
+                                    turn_action,
+                                ),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+
+                let (raw_data, event_name) = render_lifecycle_tick(
+                    idx,
+                    &chunks,
+                    &mut ctx,
+                    lifecycle.as_ref(),
+                    stream_fmt.as_deref(),
+                    &encoding,
+                    &state,
+                );
+
+                let delay_ms = match delta_delay_ms {
+                    Some(_) if idx == 0 => 0,
+                    Some(ms) if idx <= chunks.len() => ms,
+                    _ => trickle_ms,
+                };
+                if delay_ms > 0 {
+                    sleep(Duration::from_millis(delay_ms)).await;
+                }
+
+                let tick = match raw_data.filter(|d| !d.trim().is_empty()) {
+                    Some(raw) => RawTick::Data { raw, event_name },
+                    None => RawTick::Empty,
+                };
+                Some((
+                    tick,
+                    (
+                        idx + 1,
+                        chunks,
+                        ctx,
+                        lifecycle,
+                        state,
+                        trickle_ms,
+                        delta_delay_ms,
+                        disconnect_pct,
+                        stream_fmt,
+                        encoding,
+                        stop_after_deltas,
+                        turn_action,
+                    ),
+                ))
+            },
+        )
+    }
+}
+
+fn render_lifecycle_tick(
+    idx: usize,
+    chunks: &[Value],
+    ctx: &mut tera::Context,
+    lifecycle: Option<&crate::provider::StreamLifecycle>,
+    stream_fmt: Option<&str>,
+    encoding: &str,
+    state: &AppState,
+) -> (Option<String>, Option<String>) {
+    if idx == 0 {
+        let ev = lifecycle.and_then(|lc| lc.on_start.as_ref());
+        return (
+            ev.and_then(|e| render_stream_event(state, e, ctx)),
+            ev.and_then(|e| e.event_name.clone()),
+        );
+    }
+    if idx <= chunks.len() {
+        let chunk_index = idx - 1;
+        let chunk = &chunks[chunk_index];
+        ctx.insert("chunk", chunk);
+        ctx.insert("chunk_index", &chunk_index);
+
+        if let Some(ev) = lifecycle.and_then(|lc| lc.on_chunk.as_ref()) {
+            let rendered = render_stream_event(state, ev, ctx).unwrap_or_else(|| chunk.to_string());
+            return (Some(rendered), ev.event_name.clone());
+        }
+        let rendered = match stream_fmt {
+            Some(fmt) => state
+                .registry
+                .render_str(fmt, ctx)
+                .unwrap_or_else(|_| chunk.to_string()),
+            None => chunk.to_string(),
+        };
+        return (Some(rendered), None);
+    }
+
+    if let Some(lc) = lifecycle {
+        let ev = lc.on_stop.as_ref();
+        return (
+            ev.and_then(|e| render_stream_event(state, e, ctx)),
+            ev.and_then(|e| e.event_name.clone()),
+        );
+    }
+    let done = (encoding != "aws-event-stream").then(|| "[DONE]".to_string());
+    (done, None)
+}
+
+fn render_stream_event(
+    state: &AppState,
+    event: &crate::provider::StreamEvent,
+    ctx: &tera::Context,
+) -> Option<String> {
+    if let Some(tmpl) = &event.template_body {
+        Some(render_inline(&state.registry, tmpl, ctx))
+    } else {
+        event
+            .template_path
+            .as_deref()
+            .map(|path| render_path(&state.registry, path, ctx))
+    }
+}
+
+/// Resolve scenario, status/chaos, body chunking, and pacing into a shared [`StreamPlan`].
+pub(crate) fn prepare_provider_stream(
+    state: &Arc<AppState>,
+    provider: &ProviderConfig,
+    stream_config: &crate::provider::ProviderStreamConfig,
+    chaos: ChaosOutcome,
+    headers: &HeaderMap,
+    query_params: &HashMap<String, String>,
+    mut base_context: tera::Context,
+) -> StreamPlan {
+    if let ChaosOutcome::Malformed = chaos {
+        return StreamPlan::Malformed;
+    }
+
+    apply_request_mapping(provider, &state.registry, &mut base_context);
+
+    let scenario_def =
+        match crate::scenario::resolve_match(provider, &state.registry, headers, &base_context) {
+            Some(crate::scenario::ScenarioMatch::File(id)) => {
+                return StreamPlan::Scenario(crate::scenario::prepare(
+                    state,
+                    provider,
+                    &mut base_context,
+                    &id,
+                    true,
+                    headers,
+                ));
+            }
+            Some(crate::scenario::ScenarioMatch::Definition(id, def)) => {
+                crate::scenario::apply_definition_overrides(
+                    &id,
+                    &def,
+                    &state.registry,
+                    &mut base_context,
+                );
+                if def.outcome.as_deref() == Some("error") {
+                    let (err_status, err_body) = crate::scenario::render_definition_error(
+                        &def,
+                        &state.registry,
+                        &base_context,
+                    );
+                    base_context.insert("status_code", &err_status.as_u16());
+                    let mut err_headers = HeaderMap::new();
+                    apply_response_headers(
+                        &mut err_headers,
+                        provider,
+                        &state.registry,
+                        &base_context,
+                    );
+                    return StreamPlan::Error {
+                        status: err_status,
+                        headers: err_headers,
+                        body: err_body,
+                    };
+                }
+                Some(def)
+            }
+            None => None,
+        };
+
+    let (stream_status, _) = resolve_status_code(
+        chaos,
+        headers,
+        query_params,
+        provider.status_code.as_deref(),
+        &base_context,
+        state,
+    );
+    if stream_status.is_client_error() || stream_status.is_server_error() {
+        let (extra_headers, body) =
+            render_error_parts(state, provider, stream_status, &mut base_context);
+        return StreamPlan::Error {
+            status: stream_status,
+            headers: extra_headers,
+            body,
+        };
+    }
+
+    let chunks = resolve_stream_chunks(
+        provider,
+        &state.registry,
+        &base_context,
+        scenario_def.as_deref(),
+    );
+    base_context.insert("chunk_count", &chunks.len());
+    let stream_text: String = chunks.iter().filter_map(|c| c.as_str()).collect();
+    base_context.insert("stream_text", &stream_text);
+    base_context.insert("status_code", &stream_status.as_u16());
+
+    let mut extra_headers = HeaderMap::new();
+    apply_response_headers(&mut extra_headers, provider, &state.registry, &base_context);
+
+    let mut trickle_ms = headers
+        .get("x-vidai-chaos-trickle")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(state.config.chaos.trickle_ms);
+    if trickle_ms == 0 {
+        trickle_ms = 20;
+    }
+    let delta_delay_ms = scenario_def.as_ref().and_then(|d| d.delta_delay_ms);
+    let stop_after_deltas = scenario_def.as_ref().and_then(|d| d.stop_after_deltas);
+    let turn_action = scenario_def.as_ref().and_then(|d| d.turn_action.clone());
+    let split_writes = scenario_def.as_ref().is_some_and(|d| d.split_writes);
+    let fragment_event = scenario_def.as_ref().and_then(|d| d.fragment_event.clone());
+    let fragment_count = scenario_def
+        .as_ref()
+        .and_then(|d| d.fragment_count)
+        .unwrap_or(3)
+        .max(2);
+    let disconnect_pct = headers
+        .get("x-vidai-chaos-disconnect")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(state.config.chaos.disconnect_pct)
+        .clamp(0.0, 100.0);
+
+    StreamPlan::Provider(Box::new(ProviderStreamPlan {
+        status: stream_status,
+        headers: extra_headers,
+        chunks,
+        context: base_context,
+        lifecycle: stream_config.lifecycle.clone(),
+        stream_fmt: stream_config.format.clone(),
+        encoding: stream_config.encoding.clone().unwrap_or_default(),
+        aws_mode: crate::aws_event_stream::AwsPayload::from_config(
+            stream_config.aws_payload.as_deref(),
+        ),
+        is_raw_frame: stream_config.frame_format.as_deref() == Some("raw"),
+        trickle_ms,
+        delta_delay_ms,
+        disconnect_pct,
+        stop_after_deltas,
+        turn_action,
+        split_writes,
+        fragment_event,
+        fragment_count,
+    }))
+}
+
+fn encode_http_tick(
+    tick: RawTick,
+    encoding: &str,
+    aws_mode: crate::aws_event_stream::AwsPayload,
+    is_raw_frame: bool,
+) -> Option<axum::body::Bytes> {
+    match tick {
+        RawTick::Disconnect | RawTick::Hang | RawTick::DropAbrupt => None,
+        RawTick::Empty => Some(axum::body::Bytes::new()),
+        RawTick::Data { raw, event_name } => {
+            if encoding == "aws-event-stream" {
+                let bytes = crate::aws_event_stream::AwsEventStreamEncoder::encode_template_output(
+                    &raw, aws_mode,
+                );
+                return Some(axum::body::Bytes::from(bytes));
+            }
+            if is_raw_frame {
+                let mut buf = Vec::new();
+                let mut prev_blank = false;
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        if !prev_blank {
+                            buf.extend_from_slice(b"\n");
+                            prev_blank = true;
+                        }
+                    } else {
+                        buf.extend_from_slice(trimmed.as_bytes());
+                        buf.extend_from_slice(b"\n");
+                        prev_blank = false;
+                    }
+                }
+                if !prev_blank {
+                    buf.extend_from_slice(b"\n");
+                }
+                return Some(axum::body::Bytes::from(buf));
+            }
+            let minified = minify_json(raw);
+            let mut buf = Vec::new();
+            if let Some(name) = event_name {
+                buf.extend_from_slice(format!("event: {}\n", name).as_bytes());
+            }
+            for line in minified.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                buf.extend_from_slice(format!("data: {}\n", line).as_bytes());
+            }
+            buf.extend_from_slice(b"\n");
+            Some(axum::body::Bytes::from(buf))
+        }
+    }
+}
+
 pub async fn streaming_handler(
     Extension(state): Extension<Arc<AppState>>,
     OriginalUri(uri): OriginalUri,
@@ -454,10 +953,6 @@ pub async fn streaming_handler(
     Json(request_json): Json<Value>,
 ) -> Response {
     let path = uri.path();
-
-    // Streams don't have a natural "streaming error response" — real providers
-    // respond with a non-streaming HTTP error when the upstream fails.
-    // Roll chaos up front; if malformed, return a plain malformed body.
     let stream_chaos = roll_chaos(&state.config, &headers);
     if let ChaosOutcome::Malformed = stream_chaos {
         let mut resp = Response::new(axum::body::Body::from(
@@ -467,17 +962,12 @@ pub async fn streaming_handler(
         return resp;
     }
 
-    // 1. Try to find provider
     if let Some(provider_ref) = state.registry.find_provider(path) {
         let provider = provider_ref.clone();
         if let Some(stream_config) = provider.stream.clone() {
             let header_map = headers_to_map(&headers);
             let path_segments = path_segments_of(path);
-
-            let state_clone = state.clone(); // Clone Arc<AppState> for the stream
-
-            // Extract context variables
-            let mut base_context = Replacer::build_context(
+            let base_context = Replacer::build_context(
                 Some(&request_json),
                 &header_map,
                 &query_params,
@@ -485,380 +975,90 @@ pub async fn streaming_handler(
                 &request_model(&request_json, path, &provider.name),
             );
 
-            // Process request_mapping
-            apply_request_mapping(&provider, &state.registry, &mut base_context);
-
-            if let Some(id) =
-                crate::scenario::requested_id(&provider, &state.registry, &headers, &base_context)
-            {
-                return crate::scenario::respond(
-                    &state,
-                    &provider,
-                    &mut base_context,
-                    &id,
-                    true,
-                    &headers,
-                )
-                .await;
-            }
-
-            // Simulate chunks (for now, still split by whitespace until we implement better tokenization/generation)
-            let full_response = render_provider_body(&provider, &state.registry, &base_context);
-
-            let chunks = chunk_response_content(&full_response);
-
-            // Total chunk count, visible to every lifecycle template (start, chunk, stop).
-            // on_chunk also gets a zero-based `chunk_index` (issue #11).
-            base_context.insert("chunk_count", &chunks.len());
-            // Exactly what the text chunks concatenate to, so closing events
-            // (e.g. Responses `output_text.done`) can repeat the streamed text.
-            let stream_text: String = chunks.iter().filter_map(|c| c.as_str()).collect();
-            base_context.insert("stream_text", &stream_text);
-
-            let lifecycle = stream_config.lifecycle.clone();
-            let stream_fmt = stream_config.format.clone();
-            let encoding = stream_config.encoding.clone().unwrap_or_default(); // "aws-event-stream" or empty for SSE
-            let is_raw_frame = stream_config.frame_format.as_deref() == Some("raw");
-            let aws_mode = crate::aws_event_stream::AwsPayload::from_config(
-                stream_config.aws_payload.as_deref(),
-            );
-
-            let mut trickle_ms = state.config.chaos.trickle_ms;
-            let mut disconnect_pct = state.config.chaos.disconnect_pct;
-
-            // Header Overrides for Streaming Chaos
-            if let Some(val) = headers.get("x-vidai-chaos-trickle") {
-                if let Ok(ms) = val.to_str().unwrap_or_default().parse::<u64>() {
-                    trickle_ms = ms;
-                }
-            }
-            if let Some(val) = headers.get("x-vidai-chaos-disconnect") {
-                if let Ok(pct) = val.to_str().unwrap_or_default().parse::<f64>() {
-                    disconnect_pct = pct;
-                }
-            }
-
-            // Use 20ms default if no trickle configured, to ensure *some* streaming effect
-            if trickle_ms == 0 {
-                trickle_ms = 20;
-            }
-
-            let state_inner = state_clone.clone();
-            let (stream_status, stream_source) = resolve_status_code(
+            match prepare_provider_stream(
+                &state,
+                &provider,
+                &stream_config,
                 stream_chaos,
                 &headers,
                 &query_params,
-                provider.status_code.as_deref(),
-                &base_context,
-                &state,
-            );
+                base_context,
+            ) {
+                StreamPlan::Malformed => {
+                    let mut resp = Response::new(axum::body::Body::from(
+                        "This is not valid JSON { missing_brace",
+                    ));
+                    *resp.status_mut() = StatusCode::OK;
+                    return resp;
+                }
+                StreamPlan::Error {
+                    status,
+                    headers: extra_headers,
+                    body,
+                } => {
+                    let mut resp = Response::new(axum::body::Body::from(body));
+                    *resp.status_mut() = status;
+                    resp.headers_mut().insert(
+                        axum::http::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    resp.headers_mut().extend(extra_headers);
+                    return resp;
+                }
+                StreamPlan::Scenario(plan) => {
+                    return crate::scenario::into_http_response(plan);
+                }
+                StreamPlan::Provider(plan) => {
+                    use futures::StreamExt;
 
-            // If the resolved status is an error, do NOT stream — render the
-            // error template (or response template) non-streamingly, matching
-            // real providers that return HTTP 4xx/5xx with JSON body instead
-            // of an SSE stream when requests are invalid or chaos fires.
-            // Applies both to chaos overrides (VM-005) and provider-configured
-            // validation (VM-007: Anthropic max_tokens missing -> 400).
-            let is_error_status =
-                stream_status.is_client_error() || stream_status.is_server_error();
-            let _ = stream_source; // currently unused; kept for future splits
-            if is_error_status {
-                return render_error_response(&state, &provider, stream_status, &mut base_context);
-            }
+                    let stream_status = plan.status;
+                    let extra_headers = plan.headers.clone();
+                    let encoding = plan.encoding.clone();
+                    let aws_mode = plan.aws_mode;
+                    let is_raw_frame = plan.is_raw_frame;
+                    let ticks = plan.into_raw_ticks(state.clone());
+                    let stream = ticks
+                        .take_while(|tick| {
+                            futures::future::ready(!matches!(
+                                tick,
+                                RawTick::Disconnect | RawTick::Hang | RawTick::DropAbrupt
+                            ))
+                        })
+                        .filter_map(move |tick| {
+                            let item = encode_http_tick(tick, &encoding, aws_mode, is_raw_frame)
+                                .map(Ok::<_, Infallible>);
+                            futures::future::ready(item)
+                        });
 
-            base_context.insert("status_code", &stream_status.as_u16());
-            let mut extra_headers = axum::http::HeaderMap::new();
-            apply_response_headers(
-                &mut extra_headers,
-                &provider,
-                &state.registry,
-                &base_context,
-            );
+                    let body = axum::body::Body::from_stream(stream);
+                    let mut response = Response::new(body);
+                    *response.status_mut() = stream_status;
 
-            let stream = stream::unfold(
-                (
-                    0,
-                    chunks,
-                    full_response,
-                    base_context,
-                    lifecycle,
-                    state_inner,
-                    trickle_ms,
-                    disconnect_pct,
-                    stream_fmt,
-                    encoding.clone(),
-                    is_raw_frame,
-                ),
-                move |(
-                    idx,
-                    chunks,
-                    full_response,
-                    mut ctx,
-                    lifecycle,
-                    state,
-                    trickle_ms,
-                    disconnect_pct,
-                    stream_fmt,
-                    encoding,
-                    is_raw_frame,
-                )| async move {
-                    // Chaos: Early Disconnect
-                    if disconnect_pct > 0.0 {
-                        if rand::rng().random_bool(disconnect_pct / 100.0) {
-                            return None;
-                        }
-                    }
-                    // + 1 is necessary here in order to return DONE
-                    if idx > chunks.len() + 1 {
-                        return None;
-                    }
-
-                    let raw_data: Option<String> = if idx == 0 {
-                        // Start Event
-                        if let Some(lc) = &lifecycle {
-                            if let Some(on_start) = &lc.on_start {
-                                // Context setup?
-                                if let Some(tmpl) = &on_start.template_body {
-                                    Some(render_inline(&state.registry, tmpl, &ctx))
-                                } else if let Some(path) = &on_start.template_path {
-                                    Some(render_path(&state.registry, path, &ctx))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else if idx <= chunks.len() {
-                        // Chunk Event
-                        let chunk_index = idx - 1;
-                        let chunk = &chunks[chunk_index];
-                        ctx.insert("chunk", chunk);
-                        ctx.insert("chunk_index", &chunk_index);
-
-                        if let Some(lc) = &lifecycle {
-                            if let Some(on_chunk) = &lc.on_chunk {
-                                // Context already has "chunk"
-                                if let Some(tmpl) = &on_chunk.template_body {
-                                    Some(render_inline(&state.registry, tmpl, &ctx))
-                                } else if let Some(path) = &on_chunk.template_path {
-                                    Some(render_path(&state.registry, path, &ctx))
-                                } else {
-                                    Some(chunk.to_string())
-                                }
-                            } else {
-                                // Default format from config or raw
-                                if let Some(fmt) = &stream_fmt {
-                                    let mut chunk_ctx = ctx.clone();
-                                    chunk_ctx.insert("chunk", &chunk);
-                                    Some(
-                                        state
-                                            .registry
-                                            .render_str(fmt, &chunk_ctx)
-                                            .unwrap_or_else(|_| chunk.to_string()),
-                                    )
-                                } else {
-                                    Some(chunk.to_string())
-                                }
-                            }
-                        } else {
-                            Some(chunk.to_string())
-                        }
+                    if provider.stream.as_ref().unwrap().encoding.as_deref()
+                        == Some("aws-event-stream")
+                    {
+                        response.headers_mut().insert(
+                            axum::http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/vnd.amazon.eventstream"),
+                        );
                     } else {
-                        // Stop Event
-                        if let Some(lc) = &lifecycle {
-                            if let Some(on_stop) = &lc.on_stop {
-                                if let Some(tmpl) = &on_stop.template_body {
-                                    Some(render_inline(&state.registry, tmpl, &ctx))
-                                } else if let Some(path) = &on_stop.template_path {
-                                    Some(render_path(&state.registry, path, &ctx))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            if encoding == "aws-event-stream" {
-                                None
-                            } else {
-                                Some("[DONE]".to_string())
-                            }
-                        }
-                    };
-
-                    let next_idx = idx + 1;
-                    sleep(Duration::from_millis(trickle_ms)).await;
-
-                    // A template that rendered nothing emits no frame (not an empty `data:`).
-                    let raw_data = raw_data.filter(|d| !d.trim().is_empty());
-                    if let Some(data) = raw_data {
-                        // Format output based on encoding
-                        if encoding == "aws-event-stream" {
-                            let bytes = crate::aws_event_stream::AwsEventStreamEncoder::encode_template_output(&data, aws_mode);
-                            Some((
-                                Ok::<_, Infallible>(axum::body::Bytes::from(bytes)),
-                                (
-                                    next_idx,
-                                    chunks,
-                                    full_response,
-                                    ctx,
-                                    lifecycle,
-                                    state,
-                                    trickle_ms,
-                                    disconnect_pct,
-                                    stream_fmt,
-                                    encoding,
-                                    is_raw_frame,
-                                ),
-                            ))
-                        } else if is_raw_frame {
-                            // Raw frame mode: template controls SSE framing.
-                            //
-                            // SSE spec (HTML Living Standard §9.2) requires each event to end
-                            // with a blank line. Templates can emit multiple events by separating
-                            // them with blank lines — we preserve those so each event is properly
-                            // terminated on the wire. A single trailing `\n\n` is appended to
-                            // guarantee the final event is terminated even if the template omits it.
-                            let mut buf = Vec::new();
-                            let mut prev_blank = false;
-                            for line in data.lines() {
-                                let trimmed = line.trim();
-                                if trimmed.is_empty() {
-                                    if !prev_blank {
-                                        buf.extend_from_slice(b"\n");
-                                        prev_blank = true;
-                                    }
-                                } else {
-                                    buf.extend_from_slice(trimmed.as_bytes());
-                                    buf.extend_from_slice(b"\n");
-                                    prev_blank = false;
-                                }
-                            }
-                            // Ensure final event is terminated with a blank line if not already.
-                            if !prev_blank {
-                                buf.extend_from_slice(b"\n");
-                            }
-                            Some((
-                                Ok::<_, Infallible>(axum::body::Bytes::from(buf)),
-                                (
-                                    next_idx,
-                                    chunks,
-                                    full_response,
-                                    ctx,
-                                    lifecycle,
-                                    state,
-                                    trickle_ms,
-                                    disconnect_pct,
-                                    stream_fmt,
-                                    encoding,
-                                    is_raw_frame,
-                                ),
-                            ))
-                        } else {
-                            // SSE Format: auto-wrap with data: prefix
-                            let minified = minify_json(data);
-                            let mut buf = Vec::new();
-
-                            // Determine event name
-                            let mut event_name = None;
-                            if idx == 0 {
-                                if let Some(lc) = &lifecycle {
-                                    if let Some(s) = &lc.on_start {
-                                        event_name = s.event_name.clone();
-                                    }
-                                }
-                            } else if idx <= chunks.len() {
-                                if let Some(lc) = &lifecycle {
-                                    if let Some(s) = &lc.on_chunk {
-                                        event_name = s.event_name.clone();
-                                    }
-                                }
-                            } else {
-                                if let Some(lc) = &lifecycle {
-                                    if let Some(s) = &lc.on_stop {
-                                        event_name = s.event_name.clone();
-                                    }
-                                }
-                            }
-
-                            if let Some(name) = event_name {
-                                buf.extend_from_slice(format!("event: {}\n", name).as_bytes());
-                            }
-                            // SSE spec: a multi-line payload is one `data:` line per line.
-                            for line in minified.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                                buf.extend_from_slice(format!("data: {}\n", line).as_bytes());
-                            }
-                            buf.extend_from_slice(b"\n");
-                            Some((
-                                Ok::<_, Infallible>(axum::body::Bytes::from(buf)),
-                                (
-                                    next_idx,
-                                    chunks,
-                                    full_response,
-                                    ctx,
-                                    lifecycle,
-                                    state,
-                                    trickle_ms,
-                                    disconnect_pct,
-                                    stream_fmt,
-                                    encoding,
-                                    is_raw_frame,
-                                ),
-                            ))
-                        }
-                    } else {
-                        // Skip this tick (e.g. if start/stop event produced no data)
-                        Some((
-                            Ok::<_, Infallible>(axum::body::Bytes::new()),
-                            (
-                                next_idx,
-                                chunks,
-                                full_response,
-                                ctx,
-                                lifecycle,
-                                state,
-                                trickle_ms,
-                                disconnect_pct,
-                                stream_fmt,
-                                encoding,
-                                is_raw_frame,
-                            ),
-                        ))
+                        response.headers_mut().insert(
+                            axum::http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/event-stream"),
+                        );
+                        response.headers_mut().insert(
+                            axum::http::header::CACHE_CONTROL,
+                            HeaderValue::from_static("no-cache"),
+                        );
+                        response.headers_mut().insert(
+                            axum::http::header::CONNECTION,
+                            HeaderValue::from_static("keep-alive"),
+                        );
                     }
-                },
-            );
-
-            // Return Response
-            let body = axum::body::Body::from_stream(stream);
-            let mut response = Response::new(body);
-
-            *response.status_mut() = stream_status;
-
-            if provider.stream.as_ref().unwrap().encoding.as_deref() == Some("aws-event-stream") {
-                response.headers_mut().insert(
-                    axum::http::header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/vnd.amazon.eventstream"),
-                );
-            } else {
-                response.headers_mut().insert(
-                    axum::http::header::CONTENT_TYPE,
-                    HeaderValue::from_static("text/event-stream"),
-                );
-                response.headers_mut().insert(
-                    axum::http::header::CACHE_CONTROL,
-                    HeaderValue::from_static("no-cache"),
-                );
-                response.headers_mut().insert(
-                    axum::http::header::CONNECTION,
-                    HeaderValue::from_static("keep-alive"),
-                );
+                    response.headers_mut().extend(extra_headers);
+                    return response;
+                }
             }
-            response.headers_mut().extend(extra_headers);
-
-            return response;
         }
     }
 
@@ -918,28 +1118,77 @@ pub(crate) fn render_provider_body(
     }
 }
 
-/// Split rendered provider output into streamable chunks (single structured chunk
-/// for tool calls, word-level chunks for text).
-pub(crate) fn chunk_response_content(full_response: &str) -> Vec<serde_json::Value> {
-    let (content_val, has_tool_calls) = extract_content_value(full_response);
+/// Split text into fixed-width Unicode scalar value chunks (never splits mid-UTF-8 codepoint).
+pub(crate) fn chunk_text_by_chars(text: &str, width: usize) -> Vec<serde_json::Value> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let width = width.max(1);
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .chunks(width)
+        .map(|chunk| serde_json::Value::String(chunk.iter().collect()))
+        .collect()
+}
+
+fn resolve_stream_chunks(
+    provider: &ProviderConfig,
+    registry: &ProviderRegistry,
+    ctx: &tera::Context,
+    scenario_def: Option<&crate::provider::ScenarioDefinition>,
+) -> Vec<serde_json::Value> {
+    let chunk_chars = scenario_def.and_then(|d| d.chunk_chars);
+    if let Some(source) = scenario_def.and_then(|d| d.text_source.as_deref()) {
+        let text = match source {
+            "last_user" => ctx
+                .get("last_user_text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            "first_user" => ctx
+                .get("first_user_text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            "static" => scenario_def
+                .and_then(|d| d.text.as_deref())
+                .map(|t| render_inline(registry, t, ctx))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        return match chunk_chars {
+            Some(width) => chunk_text_by_chars(&text, width),
+            None => text
+                .split_whitespace()
+                .map(|w| serde_json::Value::String(format!("{w} ")))
+                .collect(),
+        };
+    }
+
+    let full_response = render_provider_body(provider, registry, ctx);
+    let (content_val, has_tool_calls) = extract_content_value(&full_response);
     if has_tool_calls {
         vec![content_val]
     } else if let Some(s) = content_val.as_str() {
-        s.split_whitespace()
-            .map(|w| serde_json::Value::String(format!("{} ", w)))
-            .collect()
+        match chunk_chars {
+            Some(width) => chunk_text_by_chars(s, width),
+            None => s
+                .split_whitespace()
+                .map(|w| serde_json::Value::String(format!("{w} ")))
+                .collect(),
+        }
     } else {
         vec![content_val]
     }
 }
 
-/// Render a non-streaming JSON error response using the provider's `error_template`.
-pub(crate) fn render_error_response(
+/// Render error body and response headers using the provider's `error_template`.
+pub(crate) fn render_error_parts(
     state: &Arc<AppState>,
     provider: &ProviderConfig,
     status: StatusCode,
     context: &mut tera::Context,
-) -> Response {
+) -> (HeaderMap, String) {
     context.insert("status_code", &status.as_u16());
     let chosen_template = provider
         .error_template
@@ -952,13 +1201,26 @@ pub(crate) fn render_error_response(
     } else {
         String::new()
     };
+    let mut headers = HeaderMap::new();
+    apply_response_headers(&mut headers, provider, &state.registry, context);
+    (headers, body)
+}
+
+/// Render a non-streaming JSON error response using the provider's `error_template`.
+pub(crate) fn render_error_response(
+    state: &Arc<AppState>,
+    provider: &ProviderConfig,
+    status: StatusCode,
+    context: &mut tera::Context,
+) -> Response {
+    let (headers, body) = render_error_parts(state, provider, status, context);
     let mut resp = Response::new(axum::body::Body::from(body));
     *resp.status_mut() = status;
     resp.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    apply_response_headers(resp.headers_mut(), provider, &state.registry, context);
+    resp.headers_mut().extend(headers);
     resp
 }
 
@@ -1121,7 +1383,7 @@ fn extract_content_value(json_str: &str) -> (serde_json::Value, bool) {
         tracing::debug!("Extracting content from JSON: {:?}", json);
         // OpenAI format: choices[0].message.content or tool_calls
         if let Some(choices) = json.get("choices").and_then(|c| c.as_array()) {
-            if let Some(first_choice) = choices.get(0) {
+            if let Some(first_choice) = choices.first() {
                 // Legacy /v1/completions: choices[0].text
                 if let Some(text) = first_choice.get("text").filter(|t| t.is_string()) {
                     return (text.clone(), false);
@@ -1146,7 +1408,7 @@ fn extract_content_value(json_str: &str) -> (serde_json::Value, bool) {
                 }
                 if item.get("type").and_then(|t| t.as_str()) == Some("message") {
                     if let Some(content_arr) = item.get("content").and_then(|c| c.as_array()) {
-                        if let Some(first_block) = content_arr.get(0) {
+                        if let Some(first_block) = content_arr.first() {
                             if let Some(text) = first_block.get("text") {
                                 return (text.clone(), false);
                             }
@@ -1159,7 +1421,7 @@ fn extract_content_value(json_str: &str) -> (serde_json::Value, bool) {
         if let Some(output) = json.get("output") {
             if let Some(message) = output.get("message") {
                 if let Some(content_arr) = message.get("content").and_then(|c| c.as_array()) {
-                    if let Some(first_block) = content_arr.get(0) {
+                    if let Some(first_block) = content_arr.first() {
                         if let Some(text) = first_block.get("text") {
                             return (text.clone(), false);
                         }
@@ -1173,7 +1435,7 @@ fn extract_content_value(json_str: &str) -> (serde_json::Value, bool) {
         // template can render it as a typed content_block_start/delta rather
         // than word-chunking the entire JSON body as text.
         if let Some(content) = json.get("content").and_then(|c| c.as_array()) {
-            if let Some(first_block) = content.get(0) {
+            if let Some(first_block) = content.first() {
                 if first_block.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
                     return (first_block.clone(), true);
                 }
@@ -1188,10 +1450,10 @@ fn extract_content_value(json_str: &str) -> (serde_json::Value, bool) {
         // OpenAI tool_calls / Anthropic tool_use so streaming doesn't try to
         // word-chunk the JSON body.
         if let Some(candidates) = json.get("candidates").and_then(|c| c.as_array()) {
-            if let Some(first_candidate) = candidates.get(0) {
+            if let Some(first_candidate) = candidates.first() {
                 if let Some(content) = first_candidate.get("content") {
                     if let Some(parts) = content.get("parts").and_then(|p| p.as_array()) {
-                        if let Some(first_part) = parts.get(0) {
+                        if let Some(first_part) = parts.first() {
                             if first_part.get("functionCall").is_some() {
                                 return (first_part.clone(), true);
                             }
@@ -1222,4 +1484,18 @@ pub async fn echo_handler(
         HeaderValue::from_static("application/json"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chunk_text_by_chars;
+
+    #[test]
+    fn chunk_text_by_chars_never_splits_multibyte_codepoints() {
+        let chunks = chunk_text_by_chars("ab🚀世界!é", 3);
+        let strs: Vec<&str> = chunks.iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(strs, vec!["ab🚀", "世界!", "é"]);
+        assert_eq!(strs.concat(), "ab🚀世界!é");
+        assert!(chunk_text_by_chars("", 3).is_empty());
+    }
 }

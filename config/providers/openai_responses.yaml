@@ -1,11 +1,53 @@
 name: "openai-responses"
-matcher: "^/v1/responses"
-methods: ["POST", "GET"]
+matcher: "^/v1/responses$"
 response_template: "openai/responses.json.j2"
 error_template: "openai/error.json.j2"
+response_headers:
+  x-request-id: "req_{{ uuid | replace(from='-', to='') }}"
+  retry-after: "{% if status_code == 429 or status_code == 503 %}2{% endif %}"
+request_mapping:
+  model: "{{ json.model | default(value='gpt-4o-mini') }}"
+scenarios:
+  dir: "openai_responses"
+  key: "{{ json.model | default(value='') }}"
+  fallback_to_provider: true
+  definitions:
+    default: {}
+    fail:
+      outcome: "failed"
+      error:
+        code: "server_error"
+        message: "Mock response failed in fail scenario."
+    error:
+      outcome: "error"
+      error:
+        status: 429
+        type: "rate_limit_exceeded"
+        code: "rate_limit_exceeded"
+        message: "Rate limit exceeded (mock error scenario)."
+    slow:
+      delta_delay_ms: 500
+    echo:
+      text_source: "last_user"
+      chunk_chars: 3
+    recall:
+      text_source: "first_user"
+      chunk_chars: 3
+    hang:
+      stop_after_deltas: 1
+      turn_action: "hang"
+    drop:
+      stop_after_deltas: 1
+      turn_action: "drop"
+    fragmented:
+      fragment_event: "response.completed"
+      fragment_count: 3
+    split:
+      split_writes: true
 websocket:
   enabled: true
   protocol: "openai-responses"
+  warmup_template: "openai/responses_stream/warmup.j2"
 stream:
   enabled: true
   frame_format: raw

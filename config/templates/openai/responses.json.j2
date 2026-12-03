@@ -52,6 +52,9 @@
   {% endif %}
 {% endif %}
 
+{%- set resp_model = model | default(value=json.model | default(value='gpt-4o-mini')) -%}
+{%- set default_input = 18 -%}
+{%- if input_tokens is defined and input_tokens != "" %}{% set default_input = input_tokens | int %}{% endif -%}
 {
   "id": "resp_{{ uuid() }}",
   "object": "response",
@@ -64,7 +67,7 @@
   "incomplete_details": null,
   "instructions": {{ json.instructions | default(value="null") | json_encode() }},
   "max_output_tokens": {{ json.max_output_tokens | default(value=50) }},
-  "model": "{{ json.model | default(value='gpt-4o-mini') }}",
+  "model": {{ resp_model | json_encode() }},
   "output": [
 {% if is_reasoning %}
     {
@@ -112,7 +115,7 @@
   "tools": [],
   "top_p": 1.0,
   "truncation": "disabled",
-  "usage": {% if is_reasoning %}{{ u::responses(o=usage_override, input=18, output=153, reasoning=128) }}{% else %}{{ u::responses(o=usage_override, input=18, output=25) }}{% endif %},
+  "usage": {% if is_reasoning %}{{ u::responses(o=usage_override, input=default_input, output=153, reasoning=128) }}{% else %}{{ u::responses(o=usage_override, input=default_input, output=25) }}{% endif %},
   "user": null,
   "metadata": {}
 }

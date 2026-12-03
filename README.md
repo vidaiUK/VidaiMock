@@ -302,10 +302,17 @@ curl -N http://localhost:8100/v1/responses \
 # Connect to ws://localhost:8100/v1/responses and send:
 #   {"type":"response.create","model":"gpt-4o","input":"Say hello"}
 # Supports previous_response_id chaining, generate:false warmup frames, tool loops,
-# and pre-upgrade X-Mock-Status / ?chaos_status= error injection.
+# 10 model-selected test scenarios (default, fail, error, slow, echo, recall, hang,
+# drop, fragmented, split), and pre-upgrade X-Mock-Status / ?chaos_status= injection.
 websocat -n ws://localhost:8100/v1/responses \
   -H "OpenAI-Beta: responses_websockets=2026-02-06" \
   <<< '{"type": "response.create", "model": "gpt-4o", "input": "Say hello"}'
+
+# Pre-upgrade WebSocket handshake failure (HTTP 429 + Retry-After + OpenAI JSON error)
+curl -i http://localhost:8100/v1/responses \
+  -H "Upgrade: websocket" -H "Connection: Upgrade" \
+  -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
+  -H "X-Mock-Status: 429"
 
 # Streaming with usage reporting
 curl -N http://localhost:8100/v1/chat/completions \
@@ -528,6 +535,45 @@ the same `error_template` pipeline:
 
 All four route to the provider's `error_template`, so SDK clients see a
 parseable error envelope regardless of how the failure was injected.
+
+### WebSocket Scenarios & Handshake Failures (`/v1/responses`)
+
+`config/providers/openai_responses.yaml` exposes 10 declarative `model`-selected
+scenarios (matching `response.create.model` or `X-Vidai-Scenario`) alongside RFC 6455
+handshake error testing:
+
+| `model` / Scenario | Behavior |
+|---|---|
+| `default` | Full lifecycle (`response.created`, deltas, `response.completed` + `usage`); supports `response_model` / `input_tokens` YAML overrides |
+| `fail` | Streams deltas then finishes with `response.failed` (`code: "server_error"`) + `usage`; subsequent turns on the same socket succeed |
+| `error` | Emits a standalone `{"type": "error", "status": 429, "error": {"code": "rate_limit_exceeded"}}` event (no `response.created`); subsequent turns succeed |
+| `slow` | Emits `response.created` immediately, then paces deltas ~500 ms apart (`delta_delay_ms: 500`) |
+| `echo` | Echoes the latest user message text in 3-scalar UTF-8-safe deltas and `response.completed` |
+| `recall` | Streams the connection's first user message text across later turns in 3-scalar deltas and `response.completed` |
+| `hang` | Emits `response.created` + 1 delta then stalls without completing; socket stays responsive to `Ping` and preemptible by a later `response.create` |
+| `drop` | Emits `response.created` + 1 delta then abruptly shuts down TCP with no WebSocket `Close` frame |
+| `fragmented` | Splits `response.completed` across 3 RFC 6455 fragments (`Text(fin=false)` → interleaved `Ping` → `Continue(fin=false)` → `Continue(fin=true)`) |
+| `split` | Writes outbound WebSocket frames 1 byte at a time via `SocketStream`, then restores normal buffering for subsequent turns |
+
+**Handshake failure modes** (rejected before `101 Switching Protocols` with `0` leaked server tasks):
+
+- **`X-Mock-Status: 401|403|429|500|503`** (or `?chaos_status=` / `X-Vidai-Scenario: error`): returns the HTTP status, OpenAI JSON `{"error": ...}` body, and `Retry-After: 2` on `429`/`503`.
+- **Unsupported `Sec-WebSocket-Version` (`!= 13`)**: returns `426 Upgrade Required` with `Sec-WebSocket-Version: 13`.
+- **Missing or invalid `Sec-WebSocket-Key`, `Upgrade`, or `Connection`**: returns `400 Bad Request`.
+- **Plain HTTP `GET /v1/responses`** (no WebSocket upgrade headers): returns `405 Method Not Allowed`.
+
+```bash
+# Test `echo` and `recall` on one socket with websocat:
+printf '%s\n%s\n' \
+  '{"type":"response.create","model":"default","input":"Remember 🚀 åäö"}' \
+  '{"type":"response.create","model":"recall","input":"ignored later text"}' \
+  | websocat ws://localhost:8100/v1/responses
+
+# Test `426 Upgrade Required` on unsupported WebSocket version:
+curl -i http://localhost:8100/v1/responses \
+  -H "Upgrade: websocket" -H "Connection: Upgrade" \
+  -H "Sec-WebSocket-Version: 12" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+```
 
 ### Tera template helpers
 

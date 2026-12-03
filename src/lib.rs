@@ -272,22 +272,33 @@ impl MockServerBuilder {
 
         let registry = provider::init_registry_with_options(&self.config_dir, self.isolated);
 
+        let ws_shutdown = websocket::WsShutdown::new();
+
         // `None` for metrics: install_recorder() is process-global and errors
         // on a second call, which would break parallel instances.
-        let app = server::create_app(config, None, registry).await;
+        let app =
+            server::create_app_with_shutdown(config, None, registry, ws_shutdown.clone()).await;
+
+        use axum::serve::ListenerExt;
+        let listener = listener.tap_io(server::configure_accepted_socket);
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let ws_shutdown_for_task = ws_shutdown.clone();
         let handle = tokio::spawn(async move {
+            let trigger = ws_shutdown_for_task.clone();
             let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async {
+                .with_graceful_shutdown(async move {
                     let _ = shutdown_rx.await;
+                    trigger.trigger();
                 })
                 .await;
+            ws_shutdown_for_task.wait_closed().await;
         });
 
         Ok(MockServer {
             addr,
             shutdown: Some(shutdown_tx),
+            ws_shutdown,
             handle: Some(handle),
         })
     }
@@ -303,6 +314,7 @@ impl MockServerBuilder {
 pub struct MockServer {
     addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
+    ws_shutdown: websocket::WsShutdown,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -326,11 +338,17 @@ impl MockServer {
         format!("http://{}", self.addr)
     }
 
+    /// Current count of active WebSocket connection tasks on this server.
+    pub fn active_ws_connections(&self) -> usize {
+        self.ws_shutdown.active_count()
+    }
+
     /// Stop the server and wait for it to finish.
     ///
     /// Prefer this over dropping when the test needs the port released before
     /// it continues.
     pub async fn shutdown(mut self) -> Result<(), Error> {
+        self.ws_shutdown.trigger();
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
@@ -345,6 +363,7 @@ impl Drop for MockServer {
     fn drop(&mut self) {
         // Best-effort: signal shutdown and abort the task. We cannot await in
         // Drop, so callers who need to observe termination use shutdown().
+        self.ws_shutdown.trigger();
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }

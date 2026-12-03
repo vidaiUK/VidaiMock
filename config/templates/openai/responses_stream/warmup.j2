@@ -2,11 +2,19 @@
 {#- OpenAI Responses WebSocket warmup (`generate: false`) lifecycle.
     Emits response.created -> response.in_progress -> response.completed with
     empty `output: []` so the client caches a response_id without assistant output. -#}
+{%- set chars = json.input | default(value=[]) | json_encode() | length -%}
+{%- if json.instructions %}{% set n = json.instructions | json_encode() | length %}{% set chars = chars + n %}{% endif -%}
+{%- if json.tools %}{% set n = json.tools | json_encode() | length %}{% set chars = chars + n %}{% endif -%}
+{%- set estimated_input = (chars / 4) | round(method="ceil") | int -%}
+{%- if estimated_input < 1 %}{% set estimated_input = 1 %}{% endif -%}
+{%- set computed_input = estimated_input -%}
+{%- if input_tokens is defined and input_tokens != "" %}{% set computed_input = input_tokens | int %}{% endif -%}
+{%- set resp_model = model | default(value=json.model | default(value='gpt-4o-mini')) -%}
 event: response.created
-data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":"{{ json.model | default(value='gpt-4o-mini') }}","previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":null}}
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":{{ resp_model | json_encode() }},"previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":null}}
 
 event: response.in_progress
-data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":"{{ json.model | default(value='gpt-4o-mini') }}","previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":null}}
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":{{ resp_model | json_encode() }},"previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":null}}
 
 event: response.completed
-data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"completed","model":"{{ json.model | default(value='gpt-4o-mini') }}","previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":{{ u::responses(o=usage_override, input=0, output=0) }}}}
+data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"completed","model":{{ resp_model | json_encode() }},"previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":{{ u::responses(o=usage_override, input=computed_input, output=0) }}}}

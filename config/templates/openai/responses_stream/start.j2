@@ -41,11 +41,12 @@
     {%- set tool_name = json.tools.0.function.name -%}
   {%- endif -%}
 {%- endif -%}
+{%- set resp_model = model | default(value=json.model | default(value='gpt-4o-mini')) -%}
 event: response.created
-data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":"{{ json.model | default(value='gpt-4o-mini') }}","previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":null}}
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":{{ resp_model | json_encode() }},"previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":null}}
 
 event: response.in_progress
-data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":"{{ json.model | default(value='gpt-4o-mini') }}","previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":null}}
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":{{ resp_model | json_encode() }},"previous_response_id":{% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":null}}
 
 {% if is_tool_mode -%}
 event: response.output_item.added

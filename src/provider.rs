@@ -81,22 +81,132 @@ pub struct ProviderConfig {
     pub websocket: Option<ProviderWebSocketConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderWebSocketConfig {
     #[serde(default)]
     pub enabled: bool,
-    /// Protocol handler identifier (e.g. "openai-responses").
+    /// Required protocol handler identifier (e.g. "openai-responses").
     /// Allows additional WebSocket endpoints (such as /v1/realtime) to opt in via YAML.
+    #[serde(default)]
     pub protocol: Option<String>,
+    /// Optional path to a Tera template rendered for warm-up turns (`generate: false`),
+    /// relative to `config/templates/`.
+    #[serde(default)]
+    pub warmup_template: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn validate_websocket_config(config: &ProviderConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(ws) = &config.websocket else {
+        return Ok(());
+    };
+    let proto = ws
+        .protocol
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Provider '{}': websocket.protocol is required when websocket is configured",
+                config.name
+            )
+        })?;
+    if !crate::websocket::is_supported_protocol(proto) {
+        return Err(format!(
+            "Provider '{}': unknown websocket.protocol '{}' (supported: {})",
+            config.name,
+            proto,
+            crate::websocket::SUPPORTED_PROTOCOLS.join(", ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScenarioConfig {
     /// Folder under `<config-dir>/scenarios/` holding this provider's scenarios.
+    #[serde(default)]
     pub dir: String,
     /// Template giving the scenario id, e.g. from the model name. Empty means
     /// "no scenario" (normal response). `X-Vidai-Scenario` always wins.
     pub key: Option<String>,
+    /// Declarative YAML scenario definitions keyed by scenario id.
+    #[serde(default)]
+    pub definitions: HashMap<String, ScenarioDefinition>,
+    /// When true, a `key` value matching neither a file script nor a definition
+    /// falls back to normal provider rendering instead of returning 500.
+    /// Explicit `X-Vidai-Scenario` headers still fail loudly when unknown.
+    #[serde(default)]
+    pub fallback_to_provider: bool,
+}
+
+/// Declarative per-scenario behavior configured in provider YAML under
+/// `scenarios.definitions.<id>`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScenarioDefinition {
+    /// Optional Tera expression overriding the response `model` field (e.g. `"{{ model }}-2026"`).
+    #[serde(default)]
+    pub response_model: Option<String>,
+    /// Optional Tera expression or numeric string overriding `input_tokens`.
+    #[serde(default)]
+    pub input_tokens: Option<String>,
+    /// Optional Tera expression or numeric string overriding `output_tokens`.
+    #[serde(default)]
+    pub output_tokens: Option<String>,
+    /// Stream outcome: `"completed"` (default), `"failed"` (`response.failed`),
+    /// or `"error"` (standalone pre-response `error` event with no `response.created`).
+    #[serde(default)]
+    pub outcome: Option<String>,
+    /// Error configuration used by `"error"` and `"failed"` outcomes.
+    #[serde(default)]
+    pub error: Option<ScenarioErrorConfig>,
+    /// Delay in milliseconds inserted before each delta frame.
+    #[serde(default)]
+    pub delta_delay_ms: Option<u64>,
+    /// Dynamic text source (`"last_user"`, `"first_user"`, or `"static"`).
+    #[serde(default)]
+    pub text_source: Option<String>,
+    /// Static text template used when `text_source: "static"`.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Fixed Unicode scalar width per delta chunk (UTF-8-safe).
+    #[serde(default)]
+    pub chunk_chars: Option<usize>,
+    /// Optional fault action after `stop_after_deltas` deltas (`"hang"` or `"drop"`).
+    #[serde(default)]
+    pub turn_action: Option<String>,
+    /// Stop normal delta generation after emitting this many delta chunks and run `turn_action`.
+    #[serde(default)]
+    pub stop_after_deltas: Option<usize>,
+    /// When true, toggle `SocketStream` 1-byte write mode for every frame in the turn.
+    #[serde(default)]
+    pub split_writes: bool,
+    /// Target event type (e.g. `"response.completed"`) to emit across fragmented WebSocket frames.
+    #[serde(default)]
+    pub fragment_event: Option<String>,
+    /// Number of fragments to split `fragment_event` across (default: `3`).
+    #[serde(default)]
+    pub fragment_count: Option<usize>,
+}
+
+/// Configurable error fields for declarative scenario definitions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScenarioErrorConfig {
+    /// Status code for standalone error outcomes (e.g. `429`, `500`).
+    #[serde(default)]
+    pub status: Option<u16>,
+    /// Error type (e.g. `"rate_limit_exceeded"`).
+    #[serde(rename = "type", default)]
+    pub error_type: Option<String>,
+    /// Error code (e.g. `"rate_limit_exceeded"`).
+    #[serde(default)]
+    pub code: Option<String>,
+    /// Error message template.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Optional offending parameter name.
+    #[serde(default)]
+    pub param: Option<String>,
 }
 
 impl ProviderConfig {
@@ -150,6 +260,12 @@ pub struct ProviderRegistry {
     pub providers: Vec<ProviderConfig>,
     compiled_matchers: Vec<(Regex, usize)>, // (Regex, index in providers)
     pub tera: Arc<Tera>,
+}
+
+impl Default for ProviderRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ProviderRegistry {
@@ -358,7 +474,7 @@ impl ProviderRegistry {
                 if file.starts_with("templates/") {
                     if let Some(content) = Asset::get(&file) {
                         let template_str = std::str::from_utf8(content.data.as_ref())?.to_string();
-                        let name = file["templates/".len()..].to_string();
+                        let name = file.strip_prefix("templates/").unwrap_or(&file).to_string();
                         tracing::debug!("Found embedded template: {}", name);
                         template_map.insert(name, template_str);
                     }
@@ -369,15 +485,13 @@ impl ProviderRegistry {
         // 2. Disk templates (overrides embedded)
         let templates_glob = config_dir.join("templates/**/*");
         if let Ok(entries) = glob(templates_glob.to_str().ok_or("Invalid template path")?) {
-            for entry in entries {
-                if let Ok(path) = entry {
-                    if path.is_file() {
-                        let content = fs::read_to_string(&path)?;
-                        let rel_path = path.strip_prefix(config_dir.join("templates/"))?;
-                        let name = rel_path.to_str().ok_or("Invalid path")?.to_string();
-                        template_map.insert(name.clone(), content);
-                        tracing::debug!("Found disk template override: {}", name);
-                    }
+            for path in entries.flatten() {
+                if path.is_file() {
+                    let content = fs::read_to_string(&path)?;
+                    let rel_path = path.strip_prefix(config_dir.join("templates/"))?;
+                    let name = rel_path.to_str().ok_or("Invalid path")?.to_string();
+                    template_map.insert(name.clone(), content);
+                    tracing::debug!("Found disk template override: {}", name);
                 }
             }
         }
@@ -429,9 +543,7 @@ impl ProviderRegistry {
 
             // Also register with config/templates/ prefix for compatibility with some provider configs
             let full_name = format!("config/templates/{}", name);
-            if let Err(_) = tera.add_raw_template(&full_name, &content) {
-                // Ignore errors for the alias if the template already failed or something
-            }
+            let _ = tera.add_raw_template(&full_name, &content);
         }
 
         // 2. Load Providers
@@ -443,29 +555,27 @@ impl ProviderRegistry {
 
         // 1. Load disk providers
         if let Ok(entries) = glob(providers_pattern.to_str().unwrap()) {
-            for entry in entries {
-                if let Ok(path) = entry {
-                    if path.is_file() {
-                        let content = fs::read_to_string(&path)?;
-                        match serde_yaml::from_str::<ProviderConfig>(&content) {
-                            Ok(config) => {
-                                tracing::debug!(
-                                    "Discovered disk provider: {} ({})",
-                                    config.name,
-                                    path.display()
-                                );
-                                all_configs.push(config);
-                                loaded_provider_names.insert(format!(
-                                    "providers/{}",
-                                    path.file_name().unwrap().to_str().unwrap()
-                                ));
-                            }
-                            Err(e) => tracing::error!(
-                                "Skipping provider {}: invalid YAML: {}",
-                                path.display(),
-                                e
-                            ),
+            for path in entries.flatten() {
+                if path.is_file() {
+                    let content = fs::read_to_string(&path)?;
+                    match serde_yaml::from_str::<ProviderConfig>(&content) {
+                        Ok(config) => {
+                            tracing::debug!(
+                                "Discovered disk provider: {} ({})",
+                                config.name,
+                                path.display()
+                            );
+                            all_configs.push(config);
+                            loaded_provider_names.insert(format!(
+                                "providers/{}",
+                                path.file_name().unwrap().to_str().unwrap()
+                            ));
                         }
+                        Err(e) => tracing::error!(
+                            "Skipping provider {}: invalid YAML: {}",
+                            path.display(),
+                            e
+                        ),
                     }
                 }
             }
@@ -497,12 +607,13 @@ impl ProviderRegistry {
         }
 
         // 3. Sort by priority (descending)
-        all_configs.sort_by(|a, b| b.priority.cmp(&a.priority));
+        all_configs.sort_by_key(|a| std::cmp::Reverse(a.priority));
 
         // 4. Register sorted providers
         self.providers.clear();
         self.compiled_matchers.clear();
         for config in all_configs {
+            validate_websocket_config(&config)?;
             // Compile inline template strings into the shared engine, so they
             // get the registered helpers (uuid(), timestamp(), has_tool_result, …)
             // and are parsed once instead of on every render.
@@ -568,10 +679,23 @@ impl ProviderRegistry {
         None
     }
 
+    /// First WebSocket-enabled provider whose `matcher` regex matches `path`,
+    /// independent of HTTP `methods`.
+    pub fn find_ws_provider(&self, path: &str) -> Option<&ProviderConfig> {
+        for (regex, idx) in &self.compiled_matchers {
+            let provider = &self.providers[*idx];
+            if provider.websocket.as_ref().is_some_and(|w| w.enabled) && regex.is_match(path) {
+                return Some(provider);
+            }
+        }
+        None
+    }
+
     pub fn add_provider(
         &mut self,
         config: ProviderConfig,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        validate_websocket_config(&config)?;
         let regex = Regex::new(&config.matcher)?;
         self.compiled_matchers.push((regex, self.providers.len()));
         self.providers.push(config);
@@ -604,6 +728,19 @@ impl ProviderConfig {
         out.extend(self.response_body.as_deref());
         out.extend(self.response_headers.values().map(String::as_str));
         out.extend(self.scenarios.as_ref().and_then(|c| c.key.as_deref()));
+        if let Some(scn) = &self.scenarios {
+            for def in scn.definitions.values() {
+                out.extend(def.response_model.as_deref());
+                out.extend(def.input_tokens.as_deref());
+                out.extend(def.output_tokens.as_deref());
+                out.extend(def.text.as_deref());
+                if let Some(err) = &def.error {
+                    out.extend(err.error_type.as_deref());
+                    out.extend(err.code.as_deref());
+                    out.extend(err.message.as_deref());
+                }
+            }
+        }
         out.extend(self.status_code.as_deref());
         if let Some(stream) = &self.stream {
             out.extend(stream.format.as_deref());
@@ -1115,5 +1252,80 @@ response_template: "openai/chat.json.j2"
         .unwrap();
         let rendered = tera.render("__default_provider_test__", &ctx).unwrap();
         assert_eq!(rendered, "true");
+    }
+
+    #[test]
+    fn test_ws_provider_lookup_is_independent_of_http_methods_and_exact() {
+        let mut registry = ProviderRegistry::new();
+        registry
+            .load_from_dir(&PathBuf::from("non_existent_dir_ws_lookup"))
+            .unwrap();
+
+        let ws = registry.find_ws_provider("/v1/responses");
+        assert!(ws.is_some(), "openai-responses must match /v1/responses");
+        assert_eq!(ws.unwrap().name, "openai-responses");
+
+        // HTTP GET is not listed in openai-responses methods (POST-only), yet WS matches.
+        assert!(registry.find_provider_for("/v1/responses", "GET").is_none());
+        assert!(registry
+            .find_provider_for("/v1/responses", "POST")
+            .is_some());
+
+        // Exact matcher ^/v1/responses$ must not match longer paths.
+        assert!(registry.find_ws_provider("/v1/responses/extra").is_none());
+        assert!(registry
+            .find_ws_provider("/v1/responses/resp_123")
+            .is_none());
+    }
+
+    #[test]
+    fn test_ws_config_rejects_missing_protocol() {
+        let temp_base = fresh_temp_dir("test_ws_missing_protocol");
+        fs::write(
+            temp_base.join("providers/ws.yaml"),
+            r#"name: "ws-missing"
+matcher: "^/v1/ws$"
+response_body: "{}"
+websocket:
+  enabled: true
+"#,
+        )
+        .unwrap();
+
+        let mut registry = ProviderRegistry::new();
+        let err = registry
+            .load_from_dir_with_options(&temp_base, true)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("websocket.protocol is required"),
+            "unexpected error: {err}"
+        );
+        fs::remove_dir_all(temp_base).unwrap();
+    }
+
+    #[test]
+    fn test_ws_config_rejects_unknown_protocol() {
+        let temp_base = fresh_temp_dir("test_ws_unknown_protocol");
+        fs::write(
+            temp_base.join("providers/ws.yaml"),
+            r#"name: "ws-unknown"
+matcher: "^/v1/ws$"
+response_body: "{}"
+websocket:
+  enabled: true
+  protocol: "martian-ws"
+"#,
+        )
+        .unwrap();
+
+        let mut registry = ProviderRegistry::new();
+        let err = registry
+            .load_from_dir_with_options(&temp_base, true)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown websocket.protocol"),
+            "unexpected error: {err}"
+        );
+        fs::remove_dir_all(temp_base).unwrap();
     }
 }
