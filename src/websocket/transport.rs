@@ -20,8 +20,8 @@
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use axum::{
@@ -36,14 +36,18 @@ use hyper_util::rt::TokioIo;
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{watch, Notify};
+use tokio::task::AbortHandle;
 use tokio::time::{timeout, Duration};
 use tokio_tungstenite::{
-    tungstenite::protocol::{
-        frame::{
-            coding::{Data, OpCode},
-            Frame,
+    tungstenite::{
+        error::Error as WsError,
+        protocol::{
+            frame::{
+                coding::{CloseCode, Data, OpCode},
+                Frame,
+            },
+            CloseFrame, Message, Role, WebSocketConfig,
         },
-        Message, Role, WebSocketConfig,
     },
     WebSocketStream,
 };
@@ -63,14 +67,25 @@ use crate::scenario::{
 
 const WS_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-/// Coordinates prompt cancellation and draining of active WebSocket tasks
-/// during server graceful shutdown.
+/// Bound on individual WebSocket send / flush operations so stalled readers cannot wedge tasks.
+pub(crate) const WS_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bound on sending a closing handshake frame before giving up on the TCP stream.
+pub(crate) const WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Graceful shutdown wait window before any surviving WebSocket tasks are aborted.
+pub(crate) const WS_SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Coordinates prompt cancellation, draining, and deadline abort of active
+/// WebSocket tasks during server graceful shutdown.
 #[derive(Clone, Debug)]
 pub struct WsShutdown {
     tx: watch::Sender<bool>,
     rx: watch::Receiver<bool>,
     active: Arc<AtomicUsize>,
     notify: Arc<Notify>,
+    next_task_id: Arc<AtomicU64>,
+    tasks: Arc<Mutex<HashMap<u64, Option<AbortHandle>>>>,
 }
 
 impl Default for WsShutdown {
@@ -87,6 +102,8 @@ impl WsShutdown {
             rx,
             active: Arc::new(AtomicUsize::new(0)),
             notify: Arc::new(Notify::new()),
+            next_task_id: Arc::new(AtomicU64::new(1)),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -95,14 +112,40 @@ impl WsShutdown {
         let _ = self.tx.send(true);
     }
 
-    /// Wait for active WebSocket tasks to close after shutdown is triggered.
+    /// Wait for active WebSocket tasks to exit cleanly up to [`WS_SHUTDOWN_GRACE_TIMEOUT`],
+    /// then abort any still-lingering tasks so none outlive `MockServer::shutdown()`.
     pub async fn wait_closed(&self) {
-        let _ = timeout(Duration::from_secs(5), async {
-            while self.active.load(Ordering::Acquire) > 0 {
-                self.notify.notified().await;
+        if timeout(WS_SHUTDOWN_GRACE_TIMEOUT, self.wait_all_exited())
+            .await
+            .is_err()
+        {
+            self.abort_all();
+            let _ = timeout(Duration::from_millis(500), self.wait_all_exited()).await;
+        }
+    }
+
+    async fn wait_all_exited(&self) {
+        loop {
+            // Enable the Notify waiter *before* checking `active` so a concurrent
+            // decrement between the load and `.await` cannot lose the wakeup.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active.load(Ordering::Acquire) == 0 {
+                return;
             }
-        })
-        .await;
+            notified.await;
+        }
+    }
+
+    fn abort_all(&self) {
+        let handles: Vec<AbortHandle> = {
+            let guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.values().flatten().cloned().collect()
+        };
+        for handle in handles {
+            handle.abort();
+        }
     }
 
     /// Number of currently live WebSocket connection tasks.
@@ -114,22 +157,45 @@ impl WsShutdown {
         self.rx.clone()
     }
 
-    fn register(&self) -> ActiveWsGuard {
+    fn register(&self) -> (u64, ActiveWsGuard) {
+        let task_id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(task_id, None);
+        }
         self.active.fetch_add(1, Ordering::AcqRel);
-        ActiveWsGuard {
-            active: Arc::clone(&self.active),
-            notify: Arc::clone(&self.notify),
+        (
+            task_id,
+            ActiveWsGuard {
+                task_id,
+                active: Arc::clone(&self.active),
+                notify: Arc::clone(&self.notify),
+                tasks: Arc::clone(&self.tasks),
+            },
+        )
+    }
+
+    fn attach_abort(&self, task_id: u64, handle: AbortHandle) {
+        let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = map.get_mut(&task_id) {
+            *slot = Some(handle);
         }
     }
 }
 
 struct ActiveWsGuard {
+    task_id: u64,
     active: Arc<AtomicUsize>,
     notify: Arc<Notify>,
+    tasks: Arc<Mutex<HashMap<u64, Option<AbortHandle>>>>,
 }
 
 impl Drop for ActiveWsGuard {
     fn drop(&mut self) {
+        {
+            let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&self.task_id);
+        }
         if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.notify.notify_waiters();
         }
@@ -157,26 +223,6 @@ impl<S> SocketStream<S> {
     /// Cap each underlying write to at most `limit` bytes (for byte-split tests).
     pub fn set_write_chunk_limit(&mut self, limit: Option<usize>) {
         self.write_chunk_limit = limit.filter(|&n| n > 0);
-    }
-
-    #[allow(dead_code)]
-    pub fn write_chunk_limit(&self) -> Option<usize> {
-        self.write_chunk_limit
-    }
-
-    #[allow(dead_code)]
-    pub fn get_ref(&self) -> &S {
-        &self.inner
-    }
-
-    #[allow(dead_code)]
-    pub fn get_mut(&mut self) -> &mut S {
-        &mut self.inner
-    }
-
-    #[allow(dead_code)]
-    pub fn into_inner(self) -> S {
-        self.inner
     }
 }
 
@@ -212,13 +258,32 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SocketStream<S> {
     }
 }
 
-/// Returns `true` when the request includes any WebSocket handshake header
-/// (`Upgrade`, `Sec-WebSocket-Key`, or `Sec-WebSocket-Version`), distinguishing
-/// upgrade attempts from plain HTTP requests.
-pub(crate) fn has_ws_upgrade_headers(headers: &HeaderMap) -> bool {
-    headers.contains_key(header::UPGRADE)
-        || headers.contains_key(header::SEC_WEBSOCKET_KEY)
-        || headers.contains_key(header::SEC_WEBSOCKET_VERSION)
+/// Returns `true` only when the request is an HTTP `GET` explicitly asking
+/// for `Upgrade: websocket`. Non-`GET` methods, non-`websocket` upgrades (such as
+/// `Upgrade: h2c`), and stray `Sec-WebSocket-*` headers stay on normal HTTP routing.
+pub(crate) fn is_ws_upgrade_request(method: &Method, headers: &HeaderMap) -> bool {
+    *method == Method::GET
+        && headers
+            .get(header::UPGRADE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+            })
+}
+
+/// Returns a WebSocket-scoped view of `provider` where `websocket.scenarios` (if set)
+/// overrides `scenarios`, keeping HTTP and WebSocket scenario routing isolated.
+pub(crate) fn effective_ws_provider(provider: &ProviderConfig) -> ProviderConfig {
+    let mut scoped = provider.clone();
+    if let Some(ws_scenarios) = provider
+        .websocket
+        .as_ref()
+        .and_then(|w| w.scenarios.clone())
+    {
+        scoped.scenarios = Some(ws_scenarios);
+    }
+    scoped
 }
 
 /// Performs pre-upgrade overrides (`X-Mock-Status`, `?chaos_status=`, chaos),
@@ -269,25 +334,29 @@ pub(crate) async fn handle_upgrade(
         &state,
     );
     if status.is_client_error() || status.is_server_error() {
-        return render_error_response(&state, &provider, status, &mut ctx);
+        return ensure_ws_426_version_header(render_error_response(
+            &state, &provider, status, &mut ctx,
+        ));
     }
 
     if let Some(resp) = maybe_preupgrade_scenario_error(&state, &provider, &parts.headers, &mut ctx)
     {
-        return resp;
+        return ensure_ws_426_version_header(resp);
     }
 
     let key = match validate_handshake(&parts.method, &parts.headers) {
         Ok(k) => k,
-        Err(resp) => return *resp,
+        Err(resp) => return ensure_ws_426_version_header(*resp),
     };
 
     let Some(on_upgrade) = parts.extensions.remove::<OnUpgrade>() else {
-        return (
-            StatusCode::UPGRADE_REQUIRED,
-            "Connection does not support HTTP upgrade",
-        )
-            .into_response();
+        return ensure_ws_426_version_header(
+            (
+                StatusCode::UPGRADE_REQUIRED,
+                "Connection does not support HTTP upgrade",
+            )
+                .into_response(),
+        );
     };
 
     let protocol_name = provider
@@ -332,18 +401,13 @@ pub(crate) async fn handle_upgrade(
         query_params,
         path_segments,
     };
-    let max_bytes =
-        usize::try_from(state.config.max_body_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
-    let max_write_bytes = max_bytes.max(128 * 1024);
-    let ws_config = WebSocketConfig::default()
-        .max_message_size(Some(max_bytes))
-        .max_frame_size(Some(max_bytes))
-        .max_write_buffer_size(max_write_bytes);
+    let ws_config = build_websocket_config(state.config.max_body_mb);
     let shutdown = state.ws_shutdown.clone();
     let mut shutdown_rx = shutdown.subscribe();
+    let (task_id, guard) = shutdown.register();
 
-    tokio::spawn(async move {
-        let _guard = shutdown.register();
+    let handle = tokio::spawn(async move {
+        let _guard = guard;
         let upgraded = tokio::select! {
             res = on_upgrade => match res {
                 Ok(u) => u,
@@ -363,8 +427,33 @@ pub(crate) async fn handle_upgrade(
         let ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(ws_config)).await;
         run_transport(ws, protocol, ws_ctx, shutdown_rx).await;
     });
+    shutdown.attach_abort(task_id, handle.abort_handle());
 
     resp
+}
+
+fn ensure_ws_426_version_header(mut resp: Response) -> Response {
+    if resp.status() == StatusCode::UPGRADE_REQUIRED
+        && !resp.headers().contains_key(header::SEC_WEBSOCKET_VERSION)
+    {
+        resp.headers_mut().insert(
+            header::SEC_WEBSOCKET_VERSION,
+            HeaderValue::from_static("13"),
+        );
+    }
+    resp
+}
+
+pub(crate) fn build_websocket_config(max_body_mb: u64) -> WebSocketConfig {
+    let defaults = WebSocketConfig::default();
+    let limit_opt = (max_body_mb > 0)
+        .then(|| usize::try_from(max_body_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX));
+    let min_write_max = defaults.write_buffer_size.saturating_add(1);
+    let max_write_bytes = limit_opt.map_or(usize::MAX, |limit| limit.max(min_write_max));
+    defaults
+        .max_message_size(limit_opt)
+        .max_frame_size(limit_opt)
+        .max_write_buffer_size(max_write_bytes)
 }
 
 fn validate_handshake(method: &Method, headers: &HeaderMap) -> Result<String, Box<Response>> {
@@ -462,7 +551,7 @@ async fn run_transport(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     for item in protocol.on_open(&ctx).await {
-        match send_outbound(&mut ws, item, &ctx).await {
+        match send_outbound(&mut ws, item, &ctx, &mut shutdown_rx).await {
             SendOutcome::Continue => {}
             SendOutcome::Break => return,
             SendOutcome::DropAbrupt => {
@@ -476,7 +565,7 @@ async fn run_transport(
         if *shutdown_rx.borrow() {
             protocol.on_cancel(&ctx).await;
             ws.get_mut().set_write_chunk_limit(None);
-            let _ = ws.close(None).await;
+            let _ = timeout(WS_CLOSE_TIMEOUT, ws.close(None)).await;
             break;
         }
 
@@ -485,14 +574,14 @@ async fn run_transport(
                 if changed.is_ok() && *shutdown_rx.borrow() {
                     protocol.on_cancel(&ctx).await;
                     ws.get_mut().set_write_chunk_limit(None);
-                    let _ = ws.close(None).await;
+                    let _ = timeout(WS_CLOSE_TIMEOUT, ws.close(None)).await;
                     break;
                 }
             }
             outbound = protocol.next_outbound(&ctx) => {
                 match outbound {
                     Some(item) => {
-                        match send_outbound(&mut ws, item, &ctx).await {
+                        match send_outbound(&mut ws, item, &ctx, &mut shutdown_rx).await {
                             SendOutcome::Continue => {}
                             SendOutcome::Break => break,
                             SendOutcome::DropAbrupt => {
@@ -504,7 +593,7 @@ async fn run_transport(
                     }
                     None => {
                         ws.get_mut().set_write_chunk_limit(None);
-                        let _ = ws.close(None).await;
+                        let _ = ws_close_bounded(&mut ws, None, &mut shutdown_rx).await;
                         break;
                     }
                 }
@@ -517,12 +606,7 @@ async fn run_transport(
                             WsAction::Close => {
                                 protocol.on_cancel(&ctx).await;
                                 ws.get_mut().set_write_chunk_limit(None);
-                                let _ = ws.close(None).await;
-                                break;
-                            }
-                            WsAction::DropAbrupt => {
-                                protocol.on_cancel(&ctx).await;
-                                drop_abrupt(ws).await;
+                                let _ = ws_close_bounded(&mut ws, None, &mut shutdown_rx).await;
                                 break;
                             }
                         }
@@ -533,12 +617,7 @@ async fn run_transport(
                             WsAction::Close => {
                                 protocol.on_cancel(&ctx).await;
                                 ws.get_mut().set_write_chunk_limit(None);
-                                let _ = ws.close(None).await;
-                                break;
-                            }
-                            WsAction::DropAbrupt => {
-                                protocol.on_cancel(&ctx).await;
-                                drop_abrupt(ws).await;
+                                let _ = ws_close_bounded(&mut ws, None, &mut shutdown_rx).await;
                                 break;
                             }
                         }
@@ -546,8 +625,8 @@ async fn run_transport(
                     Some(Ok(Message::Ping(_))) => {
                         // tokio-tungstenite queues Pong automatically; flush immediately so
                         // heartbeats are not stalled behind turn chunk delays.
-                        if let Err(e) = ws.flush().await {
-                            tracing::debug!(provider = %ctx.provider.name, error = %e, "WebSocket pong flush error");
+                        if ws_flush_bounded(&mut ws, &mut shutdown_rx).await.is_err() {
+                            tracing::debug!(provider = %ctx.provider.name, "WebSocket pong flush stopped");
                             protocol.on_cancel(&ctx).await;
                             break;
                         }
@@ -557,11 +636,28 @@ async fn run_transport(
                         protocol.on_cancel(&ctx).await;
                         // tokio-tungstenite queues the Close reply automatically; flush and exit.
                         ws.get_mut().set_write_chunk_limit(None);
-                        let _ = ws.flush().await;
+                        let _ = ws_flush_bounded(&mut ws, &mut shutdown_rx).await;
                         break;
                     }
                     Some(Err(e)) => {
                         protocol.on_cancel(&ctx).await;
+                        ws.get_mut().set_write_chunk_limit(None);
+                        if let Some((code, reason)) = close_code_for_read_error(&e) {
+                            let cf = CloseFrame {
+                                code,
+                                reason: reason.into(),
+                            };
+                            if matches!(
+                                ws_close_bounded(&mut ws, Some(cf), &mut shutdown_rx).await,
+                                Err(CloseErr::AlreadyClosed)
+                            ) {
+                                let _ = timeout(
+                                    WS_CLOSE_TIMEOUT,
+                                    write_raw_close_frame(ws.get_mut(), code, reason),
+                                )
+                                .await;
+                            }
+                        }
                         tracing::debug!(provider = %ctx.provider.name, error = %e, "WebSocket receive error");
                         break;
                     }
@@ -571,6 +667,100 @@ async fn run_transport(
                     }
                 }
             }
+        }
+    }
+}
+
+enum CloseErr {
+    AlreadyClosed,
+    IoOrTimeout,
+}
+
+fn close_code_for_read_error(err: &WsError) -> Option<(CloseCode, &'static str)> {
+    match err {
+        WsError::Capacity(_) => Some((CloseCode::Size, "Message exceeds maximum allowed size")),
+        WsError::Utf8(_) => Some((CloseCode::Invalid, "Invalid UTF-8 in text frame")),
+        WsError::Protocol(_) => Some((CloseCode::Protocol, "WebSocket protocol error")),
+        _ => None,
+    }
+}
+
+async fn write_raw_close_frame(
+    stream: &mut SocketStream,
+    code: CloseCode,
+    reason: &str,
+) -> io::Result<()> {
+    let reason_bytes = reason.as_bytes();
+    let payload_len = 2 + reason_bytes.len().min(123);
+    let mut frame = Vec::with_capacity(2 + payload_len);
+    frame.push(0x88); // FIN + Close opcode
+    frame.push(payload_len as u8);
+    frame.extend_from_slice(&u16::from(code).to_be_bytes());
+    frame.extend_from_slice(&reason_bytes[..payload_len - 2]);
+    stream.write_all(&frame).await?;
+    stream.flush().await
+}
+
+async fn ws_send_bounded<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<SocketStream<S>>,
+    msg: Message,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    if *shutdown_rx.borrow() {
+        return Err("shutdown");
+    }
+    tokio::select! {
+        res = timeout(WS_IO_TIMEOUT, ws.send(msg)) => match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err("send error"),
+            Err(_) => Err("send timeout"),
+        },
+        changed = shutdown_rx.changed() => {
+            let _ = changed;
+            Err("shutdown")
+        }
+    }
+}
+
+async fn ws_flush_bounded<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<SocketStream<S>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    if *shutdown_rx.borrow() {
+        return Err("shutdown");
+    }
+    tokio::select! {
+        res = timeout(WS_IO_TIMEOUT, ws.flush()) => match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err("flush error"),
+            Err(_) => Err("flush timeout"),
+        },
+        changed = shutdown_rx.changed() => {
+            let _ = changed;
+            Err("shutdown")
+        }
+    }
+}
+
+async fn ws_close_bounded<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<SocketStream<S>>,
+    frame: Option<CloseFrame>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<(), CloseErr> {
+    if *shutdown_rx.borrow() {
+        return Err(CloseErr::IoOrTimeout);
+    }
+    tokio::select! {
+        res = timeout(WS_CLOSE_TIMEOUT, ws.close(frame)) => match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(WsError::ConnectionClosed | WsError::AlreadyClosed)) => {
+                Err(CloseErr::AlreadyClosed)
+            }
+            Ok(Err(_)) | Err(_) => Err(CloseErr::IoOrTimeout),
+        },
+        changed = shutdown_rx.changed() => {
+            let _ = changed;
+            Err(CloseErr::IoOrTimeout)
         }
     }
 }
@@ -642,28 +832,23 @@ fn maybe_preupgrade_scenario_error(
     }
 }
 
-async fn send_outbound(
-    ws: &mut WebSocketStream<SocketStream>,
+async fn send_outbound<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<SocketStream<S>>,
     item: WsOutbound,
     ctx: &WsContext,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> SendOutcome {
     match item {
         WsOutbound::Text(text) => {
-            if let Err(e) = ws.send(Message::Text(text.into())).await {
-                tracing::debug!(provider = %ctx.provider.name, error = %e, "WebSocket send error");
+            if let Err(reason) = ws_send_bounded(ws, Message::Text(text.into()), shutdown_rx).await
+            {
+                tracing::debug!(provider = %ctx.provider.name, reason, "WebSocket send stopped");
                 return SendOutcome::Break;
             }
             SendOutcome::Continue
         }
         WsOutbound::FragmentedText { payload, fragments } => {
-            send_fragmented_text(ws, &payload, fragments, ctx).await
-        }
-        WsOutbound::Binary(bytes) => {
-            if let Err(e) = ws.send(Message::Binary(bytes.into())).await {
-                tracing::debug!(provider = %ctx.provider.name, error = %e, "WebSocket send error");
-                return SendOutcome::Break;
-            }
-            SendOutcome::Continue
+            send_fragmented_text(ws, &payload, fragments, ctx, shutdown_rx).await
         }
         WsOutbound::SetWriteChunkLimit(limit) => {
             ws.get_mut().set_write_chunk_limit(limit);
@@ -671,23 +856,26 @@ async fn send_outbound(
         }
         WsOutbound::Close => {
             ws.get_mut().set_write_chunk_limit(None);
-            let _ = ws.close(None).await;
+            let _ = ws_close_bounded(ws, None, shutdown_rx).await;
             SendOutcome::Break
         }
         WsOutbound::DropAbrupt => SendOutcome::DropAbrupt,
     }
 }
 
-async fn send_fragmented_text(
-    ws: &mut WebSocketStream<SocketStream>,
+async fn send_fragmented_text<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<SocketStream<S>>,
     payload: &str,
     fragments: usize,
     ctx: &WsContext,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> SendOutcome {
     let parts = split_str_into_fragments(payload, fragments);
     if parts.len() <= 1 {
-        if let Err(e) = ws.send(Message::Text(payload.to_string().into())).await {
-            tracing::debug!(provider = %ctx.provider.name, error = %e, "WebSocket send error");
+        if let Err(reason) =
+            ws_send_bounded(ws, Message::Text(payload.to_string().into()), shutdown_rx).await
+        {
+            tracing::debug!(provider = %ctx.provider.name, reason, "WebSocket send stopped");
             return SendOutcome::Break;
         }
         return SendOutcome::Continue;
@@ -702,19 +890,25 @@ async fn send_fragmented_text(
             OpCode::Data(Data::Continue)
         };
         let frame = Frame::message(part.as_bytes().to_vec(), opcode, is_last);
-        if let Err(e) = ws.send(Message::Frame(frame)).await {
+        if let Err(reason) = ws_send_bounded(ws, Message::Frame(frame), shutdown_rx).await {
             tracing::debug!(
                 provider = %ctx.provider.name,
-                error = %e,
+                reason,
                 fragment = idx,
-                "WebSocket fragmented frame send error"
+                "WebSocket fragmented frame send stopped"
             );
             return SendOutcome::Break;
         }
         // RFC 6455 §5.4 explicitly permits interleaving control frames (Ping) between data fragments.
         if is_first {
-            if let Err(e) = ws.send(Message::Ping(Vec::new().into())).await {
-                tracing::debug!(provider = %ctx.provider.name, error = %e, "WebSocket interleaved ping error");
+            if let Err(reason) =
+                ws_send_bounded(ws, Message::Ping(Vec::new().into()), shutdown_rx).await
+            {
+                tracing::debug!(
+                    provider = %ctx.provider.name,
+                    reason,
+                    "WebSocket interleaved ping stopped"
+                );
                 return SendOutcome::Break;
             }
         }
@@ -842,6 +1036,32 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_detection_requires_get_and_websocket_upgrade_token() {
+        let mut h = HeaderMap::new();
+        assert!(!is_ws_upgrade_request(&Method::GET, &h));
+
+        h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        assert!(is_ws_upgrade_request(&Method::GET, &h));
+        assert!(!is_ws_upgrade_request(&Method::POST, &h));
+
+        h.insert(header::UPGRADE, HeaderValue::from_static("h2c"));
+        h.insert(
+            header::SEC_WEBSOCKET_VERSION,
+            HeaderValue::from_static("13"),
+        );
+        h.insert(
+            header::SEC_WEBSOCKET_KEY,
+            HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+        );
+        assert!(!is_ws_upgrade_request(&Method::GET, &h));
+        assert!(!is_ws_upgrade_request(&Method::POST, &h));
+
+        h.remove(header::UPGRADE);
+        assert!(!is_ws_upgrade_request(&Method::GET, &h));
+        assert!(!is_ws_upgrade_request(&Method::POST, &h));
+    }
+
+    #[test]
     fn split_fragments_preserves_utf8_boundaries_and_reassembles() {
         let ascii = split_str_into_fragments("abcdef", 3);
         assert_eq!(ascii, vec!["ab", "cd", "ef"]);
@@ -855,10 +1075,11 @@ mod tests {
 
     #[tokio::test]
     async fn socket_stream_caps_write_size_when_limit_enabled() {
+        use std::sync::Mutex;
         use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
         struct RecordingWriter {
-            writes: Vec<Vec<u8>>,
+            writes: Arc<Mutex<Vec<Vec<u8>>>>,
         }
 
         impl AsyncRead for RecordingWriter {
@@ -873,11 +1094,11 @@ mod tests {
 
         impl AsyncWrite for RecordingWriter {
             fn poll_write(
-                mut self: Pin<&mut Self>,
+                self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,
                 buf: &[u8],
             ) -> Poll<io::Result<usize>> {
-                self.writes.push(buf.to_vec());
+                self.writes.lock().unwrap().push(buf.to_vec());
                 Poll::Ready(Ok(buf.len()))
             }
 
@@ -890,22 +1111,68 @@ mod tests {
             }
         }
 
-        let mut recorded = SocketStream::new(RecordingWriter { writes: Vec::new() });
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut recorded = SocketStream::new(RecordingWriter {
+            writes: Arc::clone(&writes),
+        });
         recorded.set_write_chunk_limit(Some(1));
         recorded.write_all(b"hello").await.unwrap();
-        assert_eq!(
-            recorded.get_ref().writes,
-            vec![
-                b"h".to_vec(),
-                b"e".to_vec(),
-                b"l".to_vec(),
-                b"l".to_vec(),
-                b"o".to_vec()
-            ]
-        );
+        {
+            let guard = writes.lock().unwrap();
+            assert_eq!(
+                *guard,
+                vec![
+                    b"h".to_vec(),
+                    b"e".to_vec(),
+                    b"l".to_vec(),
+                    b"l".to_vec(),
+                    b"o".to_vec()
+                ]
+            );
+            assert!(guard.iter().all(|w| w.len() == 1));
+        }
+
+        writes.lock().unwrap().clear();
         recorded.set_write_chunk_limit(None);
-        recorded.write_all(b"!").await.unwrap();
-        assert_eq!(recorded.get_ref().writes.last().unwrap(), b"!");
+        recorded.write_all(b"world").await.unwrap();
+        assert_eq!(*writes.lock().unwrap(), vec![b"world".to_vec()]);
+
+        // Also drive a real tokio-tungstenite WebSocketStream over SocketStream(RecordingWriter)
+        // to prove WebSocket frame bytes are emitted strictly <= 1 byte per poll_write when enabled.
+        let frame_writes = Arc::new(Mutex::new(Vec::new()));
+        let stream = SocketStream::new(RecordingWriter {
+            writes: Arc::clone(&frame_writes),
+        });
+        let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+        ws.get_mut().set_write_chunk_limit(Some(1));
+        ws.send(Message::Text("split-frame-payload".into()))
+            .await
+            .unwrap();
+        {
+            let guard = frame_writes.lock().unwrap();
+            assert!(
+                guard.len() > "split-frame-payload".len(),
+                "expected WebSocket frame header + payload emitted byte-by-byte, got {} writes",
+                guard.len()
+            );
+            assert!(
+                guard.iter().all(|w| w.len() == 1),
+                "every poll_write in split mode must emit at most 1 byte: {guard:?}"
+            );
+        }
+
+        frame_writes.lock().unwrap().clear();
+        ws.get_mut().set_write_chunk_limit(None);
+        ws.send(Message::Text("normal-frame-payload".into()))
+            .await
+            .unwrap();
+        {
+            let guard = frame_writes.lock().unwrap();
+            assert!(
+                guard.iter().any(|w| w.len() > 1),
+                "disabling split mode must restore multi-byte writes: {guard:?}"
+            );
+        }
 
         let (mut client, server) = duplex(128);
         let mut sock = SocketStream::new(server);
@@ -916,5 +1183,201 @@ mod tests {
         let mut received = Vec::new();
         client.read_to_end(&mut received).await.unwrap();
         assert_eq!(&received, b"hello");
+    }
+
+    #[test]
+    fn websocket_config_handles_zero_and_nonzero_max_body_mb() {
+        let unlimited = build_websocket_config(0);
+        assert_eq!(unlimited.max_message_size, None);
+        assert_eq!(unlimited.max_frame_size, None);
+        assert!(unlimited.max_write_buffer_size > unlimited.write_buffer_size);
+
+        let one_mb = build_websocket_config(1);
+        assert_eq!(one_mb.max_message_size, Some(1024 * 1024));
+        assert_eq!(one_mb.max_frame_size, Some(1024 * 1024));
+        assert!(one_mb.max_write_buffer_size > one_mb.write_buffer_size);
+    }
+
+    #[test]
+    fn close_codes_match_rfc6455_read_errors() {
+        use tokio_tungstenite::tungstenite::error::{CapacityError, ProtocolError};
+
+        assert_eq!(
+            close_code_for_read_error(&WsError::Capacity(CapacityError::MessageTooLong {
+                size: 200,
+                max_size: 100
+            }))
+            .map(|(c, _)| u16::from(c)),
+            Some(1009)
+        );
+        assert_eq!(
+            close_code_for_read_error(&WsError::Utf8("bad utf8".into())).map(|(c, _)| u16::from(c)),
+            Some(1007)
+        );
+        assert_eq!(
+            close_code_for_read_error(&WsError::Protocol(ProtocolError::UnmaskedFrameFromClient))
+                .map(|(c, _)| u16::from(c)),
+            Some(1002)
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_shutdown_wait_closed_handles_concurrent_drop_without_lost_wakeup() {
+        for _ in 0..25 {
+            let shutdown = WsShutdown::new();
+            let (_id, guard) = shutdown.register();
+            let waiter = tokio::spawn({
+                let s = shutdown.clone();
+                async move { s.wait_closed().await }
+            });
+            tokio::task::yield_now().await;
+            drop(guard);
+            timeout(Duration::from_millis(500), waiter)
+                .await
+                .expect("wait_closed must never hang on concurrent drop")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn send_outbound_toggles_one_byte_split_writes_and_restores_normal_writes() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        use crate::config::AppConfig;
+        use crate::handlers::AppState;
+        use crate::provider::{ProviderConfig, ProviderRegistry};
+
+        struct RecordingStream {
+            writes: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+
+        impl AsyncRead for RecordingStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for RecordingStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.writes.lock().unwrap().push(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let stream = SocketStream::new(RecordingStream {
+            writes: Arc::clone(&writes),
+        });
+        let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+
+        let provider = ProviderConfig {
+            name: "openai-responses".to_string(),
+            matcher: "^/v1/responses$".to_string(),
+            request_mapping: HashMap::new(),
+            response_template: None,
+            response_body: None,
+            stream: None,
+            status_code: None,
+            error_template: None,
+            priority: 0,
+            response_headers: BTreeMap::new(),
+            methods: None,
+            body_encoding: None,
+            scenarios: None,
+            websocket: None,
+        };
+        let state = Arc::new(AppState {
+            config: Arc::new(AppConfig::for_embedded(std::path::Path::new("."), false).unwrap()),
+            registry: Arc::new(ProviderRegistry::new()),
+            ws_shutdown: WsShutdown::new(),
+        });
+        let ctx = WsContext {
+            state,
+            provider,
+            upgrade_headers: HeaderMap::new(),
+            header_map: HashMap::new(),
+            query_params: HashMap::new(),
+            path_segments: vec!["v1".to_string(), "responses".to_string()],
+        };
+        let (_tx, mut shutdown_rx) = watch::channel(false);
+
+        assert!(matches!(
+            send_outbound(
+                &mut ws,
+                WsOutbound::SetWriteChunkLimit(Some(1)),
+                &ctx,
+                &mut shutdown_rx
+            )
+            .await,
+            SendOutcome::Continue
+        ));
+        assert!(matches!(
+            send_outbound(
+                &mut ws,
+                WsOutbound::Text("split-outbound-payload".to_string()),
+                &ctx,
+                &mut shutdown_rx
+            )
+            .await,
+            SendOutcome::Continue
+        ));
+        {
+            let guard = writes.lock().unwrap();
+            assert!(
+                guard.len() > "split-outbound-payload".len(),
+                "expected byte-by-byte frame + payload writes, got {} writes",
+                guard.len()
+            );
+            assert!(
+                guard.iter().all(|w| w.len() == 1),
+                "every poll_write while split mode is enabled must be 1 byte: {guard:?}"
+            );
+        }
+
+        writes.lock().unwrap().clear();
+        assert!(matches!(
+            send_outbound(
+                &mut ws,
+                WsOutbound::SetWriteChunkLimit(None),
+                &ctx,
+                &mut shutdown_rx
+            )
+            .await,
+            SendOutcome::Continue
+        ));
+        assert!(matches!(
+            send_outbound(
+                &mut ws,
+                WsOutbound::Text("normal-outbound-payload".to_string()),
+                &ctx,
+                &mut shutdown_rx
+            )
+            .await,
+            SendOutcome::Continue
+        ));
+        {
+            let guard = writes.lock().unwrap();
+            assert!(
+                guard.iter().any(|w| w.len() > 1),
+                "disabling split mode via WsOutbound::SetWriteChunkLimit(None) must restore multi-byte writes: {guard:?}"
+            );
+        }
     }
 }

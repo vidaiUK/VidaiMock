@@ -1,0 +1,6 @@
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_scn_1","object":"response","status":"in_progress","model":"{{ model }}"}}
+
+:vidai-delay 80
+event: response.completed
+data: {"type":"response.completed","sequence_number":1,"response":{"id":"resp_scn_1","object":"response","status":"completed","model":"{{ model }}","output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"echo:{{ json.input }}"}]}],"usage":{"input_tokens":77,"output_tokens":3,"total_tokens":80}}}

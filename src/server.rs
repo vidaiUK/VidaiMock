@@ -153,7 +153,10 @@ pub async fn create_app_with_shutdown(
     register_default!("/v1/models", get, models_handler);
     register_default!("/v1/embeddings", post, mock_handler);
     register_default!("/v1/images/generations", post, mock_handler);
-    register_default!("/v1/responses", any, mock_handler);
+    if !registered_paths.contains("/v1/responses") {
+        app = app.route("/v1/responses", get(mock_handler).post(mock_handler));
+        registered_paths.insert("/v1/responses".to_string());
+    }
     register_default!("/v1/moderations", post, mock_handler);
 
     // Error simulator

@@ -538,9 +538,9 @@ parseable error envelope regardless of how the failure was injected.
 
 ### WebSocket Scenarios & Handshake Failures (`/v1/responses`)
 
-`config/providers/openai_responses.yaml` exposes 10 declarative `model`-selected
-scenarios (matching `response.create.model` or `X-Vidai-Scenario`) alongside RFC 6455
-handshake error testing:
+`config/providers/openai_responses.yaml` exposes 10 WebSocket-scoped `model`-selected
+scenarios under `websocket.scenarios` (matching `response.create.model` or `X-Vidai-Scenario`,
+leaving plain HTTP `/v1/responses` unaffected) alongside RFC 6455 handshake error testing:
 
 | `model` / Scenario | Behavior |
 |---|---|

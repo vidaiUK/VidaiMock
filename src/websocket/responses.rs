@@ -55,8 +55,6 @@ enum TurnItem {
         payload: String,
         fragments: usize,
     },
-    #[allow(dead_code)]
-    Binary(Vec<u8>),
     SetWriteChunkLimit(Option<usize>),
     /// Stop emitting frames without completing or closing the socket.
     Hang,
@@ -67,7 +65,18 @@ enum TurnItem {
 struct ActiveTurn {
     response_id: Option<String>,
     completed_response_id: Option<String>,
+    model: String,
+    ws_turn: usize,
+    previous_response_id: Option<String>,
     stream: TurnStream,
+}
+
+#[derive(Debug, Clone)]
+struct HungTurn {
+    response_id: Option<String>,
+    model: String,
+    ws_turn: usize,
+    previous_response_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -78,7 +87,7 @@ enum ActiveTurnState {
     /// The previous turn intentionally stopped emitting frames without completing or closing;
     /// the socket remains readable and subsequent `response.create` turns start immediately
     /// instead of queueing behind it forever.
-    Hung,
+    Hung(HungTurn),
 }
 
 /// OpenAI Responses WebSocket protocol (`response.create`, `response.cancel`,
@@ -92,15 +101,22 @@ pub(crate) struct OpenAiResponsesProtocol {
     write_limit_active: bool,
 }
 
-/// Connection-scoped state tracking bounded valid `response_id` values and `first_user_text`.
+/// Connection-scoped state tracking bounded valid `response_id` values,
+/// 1-based turn count, and `first_user_text`.
 #[derive(Debug, Default)]
 struct WsSessionState {
     turn_ids: HashSet<String>,
     turn_order: VecDeque<String>,
     first_user_text: Option<String>,
+    turn_count: usize,
 }
 
 impl WsSessionState {
+    fn next_turn_number(&mut self) -> usize {
+        self.turn_count = self.turn_count.saturating_add(1);
+        self.turn_count
+    }
+
     fn contains_turn(&self, resp_id: &str) -> bool {
         self.turn_ids.contains(resp_id)
     }
@@ -162,7 +178,7 @@ impl WsProtocol for OpenAiResponsesProtocol {
                 }
 
                 match &mut self.turn_state {
-                    ActiveTurnState::Idle | ActiveTurnState::Hung => {
+                    ActiveTurnState::Idle | ActiveTurnState::Hung(_) => {
                         if let Some(next_payload) = self.pending_creates.pop_front() {
                             self.start_turn(next_payload, ctx);
                             continue;
@@ -179,15 +195,24 @@ impl WsProtocol for OpenAiResponsesProtocol {
                             observe_turn_frame(turn, &payload);
                             return Some(WsOutbound::FragmentedText { payload, fragments });
                         }
-                        Some(TurnItem::Binary(bytes)) => {
-                            return Some(WsOutbound::Binary(bytes));
-                        }
                         Some(TurnItem::SetWriteChunkLimit(limit)) => {
                             self.write_limit_active = limit.is_some();
                             return Some(WsOutbound::SetWriteChunkLimit(limit));
                         }
                         Some(TurnItem::Hang) => {
-                            self.turn_state = ActiveTurnState::Hung;
+                            let hung = if let ActiveTurnState::Streaming(active) =
+                                std::mem::replace(&mut self.turn_state, ActiveTurnState::Idle)
+                            {
+                                HungTurn {
+                                    response_id: active.response_id,
+                                    model: active.model,
+                                    ws_turn: active.ws_turn,
+                                    previous_response_id: active.previous_response_id,
+                                }
+                            } else {
+                                unreachable!()
+                            };
+                            self.turn_state = ActiveTurnState::Hung(hung);
                             if self.write_limit_active {
                                 self.write_limit_active = false;
                                 return Some(WsOutbound::SetWriteChunkLimit(None));
@@ -283,7 +308,7 @@ impl OpenAiResponsesProtocol {
                     self.pending_creates.push_back(payload);
                     WsAction::Continue
                 }
-                ActiveTurnState::Idle | ActiveTurnState::Hung => self.start_turn(payload, ctx),
+                ActiveTurnState::Idle | ActiveTurnState::Hung(_) => self.start_turn(payload, ctx),
             },
             "response.cancel" => {
                 let target_id = payload.get("response_id").and_then(Value::as_str);
@@ -293,14 +318,50 @@ impl OpenAiResponsesProtocol {
                             || active.response_id.is_none()
                             || active.response_id.as_deref() == target_id
                     }
-                    ActiveTurnState::Hung => true,
+                    ActiveTurnState::Hung(hung) => {
+                        target_id.is_none()
+                            || hung.response_id.is_none()
+                            || hung.response_id.as_deref() == target_id
+                    }
                     ActiveTurnState::Idle => false,
                 };
                 if should_cancel {
-                    self.turn_state = ActiveTurnState::Idle;
+                    let prev_state = std::mem::replace(&mut self.turn_state, ActiveTurnState::Idle);
                     if self.write_limit_active {
                         self.write_limit_active = false;
-                        return self.push_immediate_outbound(WsOutbound::SetWriteChunkLimit(None));
+                        if self.push_immediate_outbound(WsOutbound::SetWriteChunkLimit(None))
+                            == WsAction::Close
+                        {
+                            return WsAction::Close;
+                        }
+                    }
+                    let cancelled = match prev_state {
+                        ActiveTurnState::Streaming(active) => Some((
+                            active.response_id,
+                            active.model,
+                            active.ws_turn,
+                            active.previous_response_id,
+                        )),
+                        ActiveTurnState::Hung(hung) => Some((
+                            hung.response_id,
+                            hung.model,
+                            hung.ws_turn,
+                            hung.previous_response_id,
+                        )),
+                        ActiveTurnState::Idle => None,
+                    };
+                    if let Some((resp_id, model, ws_turn, prev_id)) = cancelled {
+                        for item in build_cancel_outbound(
+                            ctx,
+                            resp_id.as_deref(),
+                            &model,
+                            ws_turn,
+                            prev_id.as_deref(),
+                        ) {
+                            if self.push_immediate_outbound(item) == WsAction::Close {
+                                return WsAction::Close;
+                            }
+                        }
                     }
                 }
                 WsAction::Continue
@@ -323,9 +384,14 @@ impl OpenAiResponsesProtocol {
         }
 
         self.session.maybe_record_first_user_text(&effective_req);
+        let ws_turn = self.session.next_turn_number();
 
         let path_str = format!("/{}", ctx.path_segments.join("/"));
         let model = request_model(&effective_req, &path_str, &ctx.provider.name);
+        let previous_response_id = effective_req
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
 
         let mut tera_ctx = crate::replacer::Replacer::build_context(
             Some(&effective_req),
@@ -335,6 +401,7 @@ impl OpenAiResponsesProtocol {
             &model,
         );
         tera_ctx.insert("method", "GET");
+        tera_ctx.insert("ws_turn", &ws_turn);
         if let Some(first_user) = &self.session.first_user_text {
             tera_ctx.insert("first_user_text", first_user);
         }
@@ -353,10 +420,64 @@ impl OpenAiResponsesProtocol {
         self.turn_state = ActiveTurnState::Streaming(Box::new(ActiveTurn {
             response_id: None,
             completed_response_id: None,
+            model,
+            ws_turn,
+            previous_response_id,
             stream: turn_stream,
         }));
         WsAction::Continue
     }
+}
+
+fn build_cancel_outbound(
+    ctx: &WsContext,
+    response_id: Option<&str>,
+    model: &str,
+    ws_turn: usize,
+    previous_response_id: Option<&str>,
+) -> Vec<WsOutbound> {
+    let Some(tpl_path) = ctx
+        .provider
+        .websocket
+        .as_ref()
+        .and_then(|w| w.cancel_template.as_deref())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    else {
+        return Vec::new();
+    };
+
+    if !ctx.state.registry.tera.templates.contains_key(tpl_path) {
+        return vec![WsOutbound::Text(ws_error_json(
+            "cancel_template_not_found",
+            &format!("Configured websocket.cancel_template '{tpl_path}' was not found."),
+            Some("cancel_template"),
+        ))];
+    }
+
+    let cancel_json = serde_json::json!({ "model": model });
+    let mut tera_ctx = crate::replacer::Replacer::build_context(
+        Some(&cancel_json),
+        &ctx.header_map,
+        &ctx.query_params,
+        &ctx.path_segments,
+        model,
+    );
+    tera_ctx.insert("method", "GET");
+    tera_ctx.insert("ws_turn", &ws_turn);
+    if let Some(id) = response_id {
+        tera_ctx.insert("response_id", id);
+    }
+    if let Some(prev_id) = previous_response_id {
+        tera_ctx.insert("previous_response_id", prev_id);
+    }
+    apply_request_mapping(&ctx.provider, &ctx.state.registry, &mut tera_ctx);
+
+    let rendered = render_path(&ctx.state.registry, tpl_path, &tera_ctx);
+    extract_sse_json_frames(&rendered)
+        .into_iter()
+        .map(WsOutbound::Text)
+        .collect()
 }
 
 fn observe_turn_frame(turn: &mut ActiveTurn, text: &str) {
@@ -928,6 +1049,9 @@ data: [DONE]
             turn_state: ActiveTurnState::Streaming(Box::new(ActiveTurn {
                 response_id: Some("resp_hang".to_string()),
                 completed_response_id: None,
+                model: "hang".to_string(),
+                ws_turn: 1,
+                previous_response_id: None,
                 stream: Box::pin(stream::iter(vec![
                     TurnItem::Text(
                         r#"{"type":"response.created","response":{"id":"resp_hang"}}"#.to_string(),
@@ -947,7 +1071,7 @@ data: [DONE]
             timed_out.is_err(),
             "hung turn must remain idle and non-closing"
         );
-        assert!(matches!(proto.turn_state, ActiveTurnState::Hung));
+        assert!(matches!(proto.turn_state, ActiveTurnState::Hung(_)));
 
         // A later response.create executes immediately instead of queueing behind Hung.
         proto
@@ -975,6 +1099,9 @@ data: [DONE]
             turn_state: ActiveTurnState::Streaming(Box::new(ActiveTurn {
                 response_id: Some("resp_busy".to_string()),
                 completed_response_id: None,
+                model: "gpt-4o-mini".to_string(),
+                ws_turn: 1,
+                previous_response_id: None,
                 stream: Box::pin(stream::pending()),
             })),
             ..Default::default()
@@ -1032,6 +1159,9 @@ data: [DONE]
             turn_state: ActiveTurnState::Streaming(Box::new(ActiveTurn {
                 response_id: None,
                 completed_response_id: None,
+                model: "gpt-4o-mini".to_string(),
+                ws_turn: 1,
+                previous_response_id: None,
                 stream: Box::pin(stream::iter(vec![TurnItem::Text(
                     r#"{"type":"response.completed","response":{"id":"resp_done_1","output":[{"text":"big"}]}}"#
                         .to_string(),
@@ -1046,5 +1176,75 @@ data: [DONE]
         // Exhaust stream so turn completion records `resp_done_1` in WsSessionState.
         let _ = timeout(Duration::from_millis(20), proto.next_outbound(&ctx)).await;
         assert!(proto.session.contains_turn("resp_done_1"));
+    }
+
+    #[tokio::test]
+    async fn split_scenario_emits_write_chunk_limit_around_turn_frames() {
+        let mut ctx = test_ws_context();
+        let mut bundled = ProviderRegistry::new();
+        bundled
+            .load_from_dir_with_options(std::path::Path::new("__embedded_only__"), false)
+            .expect("embedded providers load");
+        ctx.provider = crate::websocket::effective_ws_provider(
+            bundled
+                .find_ws_provider("/v1/responses")
+                .expect("bundled openai-responses WS provider exists"),
+        );
+        ctx.state = Arc::new(AppState {
+            config: Arc::clone(&ctx.state.config),
+            registry: Arc::new(bundled),
+            ws_shutdown: WsShutdown::new(),
+        });
+
+        let mut proto = OpenAiResponsesProtocol::default();
+        let act = proto
+            .on_message(
+                WsInbound::Text(
+                    serde_json::json!({
+                        "type": "response.create",
+                        "model": "split",
+                        "input": "split wiring check"
+                    })
+                    .to_string(),
+                ),
+                &ctx,
+            )
+            .await;
+        assert_eq!(act, WsAction::Continue);
+
+        let mut items = Vec::new();
+        loop {
+            let item = timeout(Duration::from_secs(5), proto.next_outbound(&ctx))
+                .await
+                .expect("split turn outbound timed out")
+                .expect("split turn must stay open");
+            let is_reset = matches!(item, WsOutbound::SetWriteChunkLimit(None));
+            items.push(item);
+            if is_reset {
+                break;
+            }
+        }
+
+        assert!(
+            matches!(items.first(), Some(WsOutbound::SetWriteChunkLimit(Some(1)))),
+            "first outbound item for split scenario must enable 1-byte writes: {items:?}"
+        );
+        assert!(
+            matches!(items.last(), Some(WsOutbound::SetWriteChunkLimit(None))),
+            "final outbound item for split scenario must restore normal writes: {items:?}"
+        );
+        let texts: Vec<&str> = items
+            .iter()
+            .filter_map(|i| match i {
+                WsOutbound::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts
+            .first()
+            .is_some_and(|t| t.contains("response.created")));
+        assert!(texts
+            .last()
+            .is_some_and(|t| t.contains("response.completed")));
     }
 }

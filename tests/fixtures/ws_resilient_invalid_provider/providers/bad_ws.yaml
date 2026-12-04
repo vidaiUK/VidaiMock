@@ -1,0 +1,6 @@
+name: "bad-ws-provider"
+matcher: "^/v1/bad-ws$"
+response_body: '{"should":"not load"}'
+websocket:
+  enabled: true
+  protocol: "unsupported-proto"

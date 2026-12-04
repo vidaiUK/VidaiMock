@@ -220,21 +220,20 @@ pub async fn mock_handler(Extension(state): Extension<Arc<AppState>>, req: Reque
     let headers = parts.headers.clone();
 
     if let Some(ws_provider) = state.registry.find_ws_provider(&path) {
-        if crate::websocket::has_ws_upgrade_headers(&headers) {
+        if crate::websocket::is_ws_upgrade_request(&method, &headers) {
             return crate::websocket::handle_upgrade(
                 state.clone(),
-                ws_provider.clone(),
+                crate::websocket::effective_ws_provider(ws_provider),
                 parts,
                 &path,
                 query_params,
             )
             .await;
         }
-        if method == axum::http::Method::GET
-            && state
-                .registry
-                .find_provider_for(&path, method.as_str())
-                .is_none()
+        if state
+            .registry
+            .find_provider_for(&path, method.as_str())
+            .is_none()
         {
             return (
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -334,6 +333,7 @@ pub async fn mock_handler(Extension(state): Extension<Arc<AppState>>, req: Reque
                 if def.outcome.as_deref() == Some("error") {
                     let (status, err_body) =
                         crate::scenario::render_definition_error(&def, &state.registry, &context);
+                    context.insert("status_code", &status.as_u16());
                     let mut response = Response::new(axum::body::Body::from(err_body));
                     *response.status_mut() = status;
                     response.headers_mut().insert(

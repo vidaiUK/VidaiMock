@@ -37,12 +37,7 @@ pub(crate) enum WsInbound {
 #[derive(Debug, Clone)]
 pub(crate) enum WsOutbound {
     Text(String),
-    FragmentedText {
-        payload: String,
-        fragments: usize,
-    },
-    #[allow(dead_code)]
-    Binary(Vec<u8>),
+    FragmentedText { payload: String, fragments: usize },
     SetWriteChunkLimit(Option<usize>),
     Close,
     DropAbrupt,
@@ -52,10 +47,7 @@ pub(crate) enum WsOutbound {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WsAction {
     Continue,
-    #[allow(dead_code)]
     Close,
-    #[allow(dead_code)]
-    DropAbrupt,
 }
 
 /// Immutable per-connection HTTP upgrade context passed to protocol hooks.

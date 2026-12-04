@@ -21,10 +21,10 @@ mod protocol;
 mod responses;
 mod transport;
 
-#[allow(unused_imports)]
-pub(crate) use protocol::{WsAction, WsContext, WsInbound, WsOutbound, WsProtocol};
-#[allow(unused_imports)]
-pub(crate) use transport::{handle_upgrade, has_ws_upgrade_headers, SocketStream, WsShutdown};
+pub(crate) use protocol::WsProtocol;
+pub(crate) use transport::{
+    effective_ws_provider, handle_upgrade, is_ws_upgrade_request, WsShutdown,
+};
 
 /// Supported `websocket.protocol` values in provider YAML configs.
 pub(crate) const SUPPORTED_PROTOCOLS: &[&str] = &["openai-responses"];
