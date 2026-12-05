@@ -118,6 +118,7 @@ pub async fn create_app_with_shutdown(
         config: Arc::new(config.clone()),
         registry,
         ws_shutdown,
+        shared_responses: Default::default(),
     });
 
     let mut app = Router::new()

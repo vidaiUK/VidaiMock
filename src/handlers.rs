@@ -28,7 +28,7 @@ use axum::{
 use futures::stream::{self};
 use rand::Rng;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::time::{sleep, Duration};
@@ -37,11 +37,100 @@ use crate::config::AppConfig;
 use crate::provider::{ProviderConfig, ProviderRegistry};
 // use crate::formats::load_response; // Function removed/unused
 
+/// Maximum number of `store: true` response IDs retained globally across WebSocket connections.
+pub(crate) const MAX_SHARED_RESPONSES: usize = 1024;
+
+/// Bounded FIFO set of string identifiers that shares a single immutable `Arc<str>`
+/// heap allocation between its lookup set and eviction queue, dropping evicted
+/// entries immediately.
+#[derive(Debug)]
+pub(crate) struct BoundedIdSet {
+    ids: HashSet<Arc<str>>,
+    order: VecDeque<Arc<str>>,
+    capacity: usize,
+}
+
+impl BoundedIdSet {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            ids: HashSet::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+
+    pub(crate) fn insert(&mut self, id: &str) {
+        if self.ids.contains(id) {
+            return;
+        }
+        while self.order.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.ids.remove(oldest.as_ref());
+            }
+        }
+        let shared: Arc<str> = Arc::from(id);
+        self.ids.insert(Arc::clone(&shared));
+        self.order.push_back(shared);
+    }
+
+    pub(crate) fn remove(&mut self, id: &str) -> bool {
+        if self.ids.remove(id) {
+            self.order.retain(|item| item.as_ref() != id);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.ids.len()
+    }
+}
+
+/// Server-scoped bounded cache of WebSocket `store: true` response IDs allowing
+/// cross-socket `previous_response_id` continuation without unbounded growth.
+#[derive(Clone, Debug)]
+pub struct SharedResponseStore {
+    inner: Arc<std::sync::Mutex<BoundedIdSet>>,
+}
+
+impl Default for SharedResponseStore {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(BoundedIdSet::with_capacity(
+                MAX_SHARED_RESPONSES,
+            ))),
+        }
+    }
+}
+
+impl SharedResponseStore {
+    pub fn record(&self, id: &str) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id);
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
     pub registry: Arc<crate::provider::ProviderRegistry>,
     pub ws_shutdown: crate::websocket::WsShutdown,
+    pub shared_responses: SharedResponseStore,
 }
 
 /// Apply configured latency delay for realistic simulation mode

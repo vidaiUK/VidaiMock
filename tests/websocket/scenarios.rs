@@ -710,7 +710,7 @@ async fn ws_supports_scenarios_warmup_template_and_custom_model_token_mapping() 
     assert_eq!(mapped_done["response"]["model"], "gpt-4.1-2026");
     assert_eq!(mapped_done["response"]["usage"]["input_tokens"], 321);
 
-    // 3. Model-selected scenario .sse.j2 with :vidai-delay lower bound and template context.
+    // 3. Model-selected scenario .sse.j2 with :vidai-delay lower bound and fresh resp_ IDs on replay.
     let t0 = Instant::now();
     send_json(
         &mut ws,
@@ -732,6 +732,32 @@ async fn ws_supports_scenarios_warmup_template_and_custom_model_token_mapping() 
     assert_eq!(
         scn_turn[1]["response"]["output"][0]["content"][0]["text"],
         "echo:hello-scn"
+    );
+    let rec_id_1_start = scn_turn[0]["response"]["id"].as_str().unwrap();
+    let rec_id_1_end = scn_turn[1]["response"]["id"].as_str().unwrap();
+    assert!(rec_id_1_start.starts_with("resp_"));
+    assert_ne!(rec_id_1_start, "resp_scn_1");
+    assert_eq!(rec_id_1_start, rec_id_1_end);
+
+    send_json(
+        &mut ws,
+        &json!({
+            "type": "response.create",
+            "model": "scn-echo",
+            "input": "hello-scn-2"
+        }),
+    )
+    .await;
+    let scn_turn_2 = read_turn_events(&mut ws).await;
+    assert_eq!(scn_turn_2.len(), 2);
+    let rec_id_2_start = scn_turn_2[0]["response"]["id"].as_str().unwrap();
+    let rec_id_2_end = scn_turn_2[1]["response"]["id"].as_str().unwrap();
+    assert!(rec_id_2_start.starts_with("resp_"));
+    assert_ne!(rec_id_2_start, "resp_scn_1");
+    assert_eq!(rec_id_2_start, rec_id_2_end);
+    assert_ne!(
+        rec_id_1_end, rec_id_2_end,
+        "replaying recorded scenario must mint a fresh resp_ ID per turn"
     );
 
     // 4. Model-selected error scenario (.status + .body) emits structured WS error event.

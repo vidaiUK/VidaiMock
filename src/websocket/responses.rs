@@ -17,20 +17,23 @@
  * VidaiMock: OpenAI Responses API WebSocket protocol implementation.
  */
 
-use std::collections::{HashSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
 use futures::{future::BoxFuture, stream, Stream, StreamExt};
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::time::sleep;
+use uuid::Uuid;
 
 use super::protocol::{WsAction, WsContext, WsInbound, WsOutbound, WsProtocol};
 use crate::handlers::{
     apply_latency, apply_request_mapping, prepare_provider_stream, render_error_parts, render_path,
-    render_provider_body, request_model, resolve_status_code, roll_chaos, AppState, ChaosOutcome,
-    RawTick, StreamPlan,
+    render_provider_body, request_model, resolve_status_code, roll_chaos, AppState, BoundedIdSet,
+    ChaosOutcome, RawTick, SharedResponseStore, StreamPlan,
 };
 use crate::scenario::ScenarioPlan;
 
@@ -65,6 +68,9 @@ enum TurnItem {
 struct ActiveTurn {
     response_id: Option<String>,
     completed_response_id: Option<String>,
+    failed: bool,
+    deltas_emitted: usize,
+    persist_shared: bool,
     model: String,
     ws_turn: usize,
     previous_response_id: Option<String>,
@@ -74,6 +80,7 @@ struct ActiveTurn {
 #[derive(Debug, Clone)]
 struct HungTurn {
     response_id: Option<String>,
+    deltas_emitted: usize,
     model: String,
     ws_turn: usize,
     previous_response_id: Option<String>,
@@ -102,13 +109,25 @@ pub(crate) struct OpenAiResponsesProtocol {
 }
 
 /// Connection-scoped state tracking bounded valid `response_id` values,
+/// lazily tracked connection-evicted shared parent IDs (from failed chained turns),
 /// 1-based turn count, and `first_user_text`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct WsSessionState {
-    turn_ids: HashSet<String>,
-    turn_order: VecDeque<String>,
+    turns: BoundedIdSet,
+    evicted: Option<BoundedIdSet>,
     first_user_text: Option<String>,
     turn_count: usize,
+}
+
+impl Default for WsSessionState {
+    fn default() -> Self {
+        Self {
+            turns: BoundedIdSet::with_capacity(MAX_STORED_TURNS),
+            evicted: None,
+            first_user_text: None,
+            turn_count: 0,
+        }
+    }
 }
 
 impl WsSessionState {
@@ -117,22 +136,27 @@ impl WsSessionState {
         self.turn_count
     }
 
-    fn contains_turn(&self, resp_id: &str) -> bool {
-        self.turn_ids.contains(resp_id)
+    fn is_available(&self, shared: &SharedResponseStore, resp_id: &str) -> bool {
+        if self.evicted.as_ref().is_some_and(|e| e.contains(resp_id)) {
+            return false;
+        }
+        self.turns.contains(resp_id) || shared.contains(resp_id)
     }
 
     fn record_turn(&mut self, resp_id: &str) {
-        if self.turn_ids.contains(resp_id) {
-            return;
+        if let Some(evicted) = &mut self.evicted {
+            evicted.remove(resp_id);
         }
-        while self.turn_order.len() >= MAX_STORED_TURNS {
-            if let Some(oldest) = self.turn_order.pop_front() {
-                self.turn_ids.remove(&oldest);
-            }
+        self.turns.insert(resp_id);
+    }
+
+    fn evict_turn(&mut self, shared: &SharedResponseStore, resp_id: &str) {
+        self.turns.remove(resp_id);
+        if shared.contains(resp_id) {
+            self.evicted
+                .get_or_insert_with(|| BoundedIdSet::with_capacity(MAX_STORED_TURNS))
+                .insert(resp_id);
         }
-        let owned = resp_id.to_string();
-        self.turn_ids.insert(owned.clone());
-        self.turn_order.push_back(owned);
     }
 
     fn maybe_record_first_user_text(&mut self, effective_req: &Value) {
@@ -188,11 +212,17 @@ impl WsProtocol for OpenAiResponsesProtocol {
                     }
                     ActiveTurnState::Streaming(turn) => match turn.stream.next().await {
                         Some(TurnItem::Text(text)) => {
-                            observe_turn_frame(turn, &text);
+                            if let Some(parent_id) = observe_turn_frame(turn, &text) {
+                                self.session
+                                    .evict_turn(&ctx.state.shared_responses, &parent_id);
+                            }
                             return Some(WsOutbound::Text(text));
                         }
                         Some(TurnItem::FragmentedText { payload, fragments }) => {
-                            observe_turn_frame(turn, &payload);
+                            if let Some(parent_id) = observe_turn_frame(turn, &payload) {
+                                self.session
+                                    .evict_turn(&ctx.state.shared_responses, &parent_id);
+                            }
                             return Some(WsOutbound::FragmentedText { payload, fragments });
                         }
                         Some(TurnItem::SetWriteChunkLimit(limit)) => {
@@ -205,6 +235,7 @@ impl WsProtocol for OpenAiResponsesProtocol {
                             {
                                 HungTurn {
                                     response_id: active.response_id,
+                                    deltas_emitted: active.deltas_emitted,
                                     model: active.model,
                                     ws_turn: active.ws_turn,
                                     previous_response_id: active.previous_response_id,
@@ -235,8 +266,13 @@ impl WsProtocol for OpenAiResponsesProtocol {
                             if let ActiveTurnState::Streaming(finished) =
                                 std::mem::replace(&mut self.turn_state, ActiveTurnState::Idle)
                             {
-                                if let Some(resp_id) = finished.completed_response_id {
-                                    self.session.record_turn(&resp_id);
+                                if !finished.failed {
+                                    if let Some(resp_id) = finished.completed_response_id {
+                                        self.session.record_turn(&resp_id);
+                                        if finished.persist_shared {
+                                            ctx.state.shared_responses.record(&resp_id);
+                                        }
+                                    }
                                 }
                             }
                             if self.write_limit_active {
@@ -338,22 +374,25 @@ impl OpenAiResponsesProtocol {
                     let cancelled = match prev_state {
                         ActiveTurnState::Streaming(active) => Some((
                             active.response_id,
+                            active.deltas_emitted,
                             active.model,
                             active.ws_turn,
                             active.previous_response_id,
                         )),
                         ActiveTurnState::Hung(hung) => Some((
                             hung.response_id,
+                            hung.deltas_emitted,
                             hung.model,
                             hung.ws_turn,
                             hung.previous_response_id,
                         )),
                         ActiveTurnState::Idle => None,
                     };
-                    if let Some((resp_id, model, ws_turn, prev_id)) = cancelled {
+                    if let Some((resp_id, deltas_emitted, model, ws_turn, prev_id)) = cancelled {
                         for item in build_cancel_outbound(
                             ctx,
                             resp_id.as_deref(),
+                            deltas_emitted,
                             &model,
                             ws_turn,
                             prev_id.as_deref(),
@@ -379,12 +418,20 @@ impl OpenAiResponsesProtocol {
 
     fn start_turn(&mut self, payload: Value, ctx: &WsContext) -> WsAction {
         let effective_req = normalize_create_payload(&payload);
-        if let Err(err_json) = validate_previous_response_id(&self.session, &effective_req) {
+        if let Err(err_json) = validate_previous_response_id(
+            &self.session,
+            &ctx.state.shared_responses,
+            &effective_req,
+        ) {
             return self.push_immediate_outbound(WsOutbound::Text(err_json));
         }
 
         self.session.maybe_record_first_user_text(&effective_req);
         let ws_turn = self.session.next_turn_number();
+        let persist_shared = effective_req
+            .get("store")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         let path_str = format!("/{}", ctx.path_segments.join("/"));
         let model = request_model(&effective_req, &path_str, &ctx.provider.name);
@@ -420,6 +467,9 @@ impl OpenAiResponsesProtocol {
         self.turn_state = ActiveTurnState::Streaming(Box::new(ActiveTurn {
             response_id: None,
             completed_response_id: None,
+            failed: false,
+            deltas_emitted: 0,
+            persist_shared,
             model,
             ws_turn,
             previous_response_id,
@@ -432,6 +482,7 @@ impl OpenAiResponsesProtocol {
 fn build_cancel_outbound(
     ctx: &WsContext,
     response_id: Option<&str>,
+    emitted_deltas: usize,
     model: &str,
     ws_turn: usize,
     previous_response_id: Option<&str>,
@@ -465,6 +516,7 @@ fn build_cancel_outbound(
     );
     tera_ctx.insert("method", "GET");
     tera_ctx.insert("ws_turn", &ws_turn);
+    tera_ctx.insert("emitted_deltas", &emitted_deltas);
     if let Some(id) = response_id {
         tera_ctx.insert("response_id", id);
     }
@@ -480,24 +532,53 @@ fn build_cancel_outbound(
         .collect()
 }
 
-fn observe_turn_frame(turn: &mut ActiveTurn, text: &str) {
-    if !text.contains("\"response.created\"") && !text.contains("\"response.completed\"") {
-        return;
-    }
-    if let Ok(parsed) = serde_json::from_str::<Value>(text) {
-        match parsed.get("type").and_then(Value::as_str) {
-            Some("response.created") => {
-                if let Some(id) = parsed.pointer("/response/id").and_then(Value::as_str) {
-                    turn.response_id = Some(id.to_string());
-                }
+#[derive(Deserialize)]
+struct BorrowedFrameHeader<'a> {
+    #[serde(rename = "type", borrow, default)]
+    event_type: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    response: Option<BorrowedResponseId<'a>>,
+}
+
+#[derive(Deserialize)]
+struct BorrowedResponseId<'a> {
+    #[serde(borrow, default)]
+    id: Option<Cow<'a, str>>,
+}
+
+/// Inspect an emitted turn frame, tracking `response_id`, `deltas_emitted`, and completion.
+/// Uses borrowed deserialization so intermediate frames avoid allocating a JSON `Value` tree.
+/// When the frame represents a terminal failure (`response.failed` or `error`), moves and returns
+/// any chained `previous_response_id` so the caller can evict it from the connection cache.
+fn observe_turn_frame(turn: &mut ActiveTurn, text: &str) -> Option<String> {
+    let Ok(parsed) = serde_json::from_str::<BorrowedFrameHeader<'_>>(text) else {
+        return None;
+    };
+    match parsed.event_type.as_deref() {
+        Some("response.created") => {
+            if let Some(id) = parsed.response.and_then(|r| r.id) {
+                turn.response_id = Some(id.into_owned());
             }
-            Some("response.completed") => {
-                if let Some(id) = parsed.pointer("/response/id").and_then(Value::as_str) {
-                    turn.completed_response_id = Some(id.to_string());
-                }
-            }
-            _ => {}
+            None
         }
+        Some("response.output_text.delta" | "response.function_call_arguments.delta") => {
+            turn.deltas_emitted = turn.deltas_emitted.saturating_add(1);
+            None
+        }
+        Some("response.completed") => {
+            if !turn.failed {
+                if let Some(id) = parsed.response.and_then(|r| r.id) {
+                    turn.completed_response_id = Some(id.into_owned());
+                }
+            }
+            None
+        }
+        Some("response.failed" | "error") => {
+            turn.failed = true;
+            turn.completed_response_id = None;
+            turn.previous_response_id.take()
+        }
+        _ => None,
     }
 }
 
@@ -621,9 +702,10 @@ fn build_generate_turn_stream(ctx: &WsContext, mut tera_ctx: tera::Context) -> T
             if status.is_client_error() || status.is_server_error() {
                 single_frame_stream(state, headers, normalize_ws_error_frame(status, &body))
             } else {
+                let fresh_resp_id = format!("resp_{}", Uuid::new_v4());
                 let items: Vec<TurnItem> = extract_sse_json_frames(&body)
                     .into_iter()
-                    .map(TurnItem::Text)
+                    .map(|f| TurnItem::Text(rewrite_recorded_response_id(f, &fresh_resp_id)))
                     .collect();
                 Box::pin(
                     stream::once(async move {
@@ -639,19 +721,22 @@ fn build_generate_turn_stream(ctx: &WsContext, mut tera_ctx: tera::Context) -> T
             default_gap,
             ..
         }) => {
-            let ev_stream =
-                stream::unfold(events.into_iter().enumerate(), move |mut iter| async move {
+            let fresh_resp_id: Arc<str> = Arc::from(format!("resp_{}", Uuid::new_v4()));
+            let ev_stream = stream::unfold(events.into_iter().enumerate(), move |mut iter| {
+                let fresh_resp_id = Arc::clone(&fresh_resp_id);
+                async move {
                     let (idx, ev) = iter.next()?;
                     if let Some(delay) = ev.delay.or(if idx > 0 { default_gap } else { None }) {
                         sleep(delay).await;
                     }
                     let items: Vec<TurnItem> = extract_sse_json_frames(&ev.text)
                         .into_iter()
-                        .map(TurnItem::Text)
+                        .map(|f| TurnItem::Text(rewrite_recorded_response_id(f, &fresh_resp_id)))
                         .collect();
                     Some((stream::iter(items), iter))
-                })
-                .flatten();
+                }
+            })
+            .flatten();
             Box::pin(
                 stream::once(async move {
                     apply_latency(&state.config, &headers).await;
@@ -679,7 +764,7 @@ fn build_generate_turn_stream(ctx: &WsContext, mut tera_ctx: tera::Context) -> T
                                 let should_fragment =
                                     fragment_event.as_deref().is_some_and(|target| {
                                         fragment_count > 1
-                                            && frame_event_type(&frame).as_deref() == Some(target)
+                                            && frame_matches_event_type(&frame, target)
                                     });
                                 if should_fragment {
                                     TurnItem::FragmentedText {
@@ -714,10 +799,50 @@ fn build_generate_turn_stream(ctx: &WsContext, mut tera_ctx: tera::Context) -> T
     }
 }
 
-fn frame_event_type(frame: &str) -> Option<String> {
-    serde_json::from_str::<Value>(frame)
+/// Give recorded WebSocket scenario playback a fresh `resp_` ID applied consistently
+/// across all events in that turn while leaving `previous_response_id` and item IDs untouched.
+/// Returns `frame` unchanged without JSON parsing when `"resp_"` does not appear in it.
+fn rewrite_recorded_response_id(frame: String, fresh_resp_id: &str) -> String {
+    if !frame.contains("resp_") {
+        return frame;
+    }
+    let Ok(mut val) = serde_json::from_str::<Value>(&frame) else {
+        return frame;
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return frame;
+    };
+    let mut changed = false;
+    if let Some(resp_obj) = obj.get_mut("response").and_then(Value::as_object_mut) {
+        if let Some(Value::String(id)) = resp_obj.get_mut("id") {
+            if id.starts_with("resp_") {
+                id.clear();
+                id.push_str(fresh_resp_id);
+                changed = true;
+            }
+        }
+    }
+    for key in ["response_id", "id"] {
+        if let Some(Value::String(id)) = obj.get_mut(key) {
+            if id.starts_with("resp_") {
+                id.clear();
+                id.push_str(fresh_resp_id);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        val.to_string()
+    } else {
+        frame
+    }
+}
+
+fn frame_matches_event_type(frame: &str, target: &str) -> bool {
+    serde_json::from_str::<BorrowedFrameHeader<'_>>(frame)
         .ok()
-        .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string))
+        .and_then(|hdr| hdr.event_type)
+        .is_some_and(|t| t == target)
 }
 
 fn single_frame_stream(
@@ -737,6 +862,7 @@ fn immediate_error_stream(err_json: String) -> TurnStream {
 
 fn validate_previous_response_id(
     session: &WsSessionState,
+    shared: &SharedResponseStore,
     effective_req: &Value,
 ) -> Result<(), String> {
     let Some(prev_val) = effective_req
@@ -752,7 +878,7 @@ fn validate_previous_response_id(
             Some("previous_response_id"),
         ));
     };
-    if session.contains_turn(prev_id) {
+    if session.is_available(shared, prev_id) {
         Ok(())
     } else {
         Err(ws_error_json(
@@ -905,6 +1031,7 @@ mod tests {
             config: Arc::new(AppConfig::for_embedded(std::path::Path::new("."), false).unwrap()),
             registry: Arc::new(ProviderRegistry::new()),
             ws_shutdown: WsShutdown::new(),
+            shared_responses: Default::default(),
         });
         WsContext {
             state,
@@ -949,12 +1076,13 @@ data: [DONE]
         for i in 0..(MAX_STORED_TURNS + 20) {
             session.record_turn(&format!("resp_{i}"));
         }
-        assert_eq!(session.turn_ids.len(), MAX_STORED_TURNS);
-        assert_eq!(session.turn_order.len(), MAX_STORED_TURNS);
-        assert!(!session.contains_turn("resp_0"));
-        assert!(!session.contains_turn("resp_19"));
-        assert!(session.contains_turn("resp_20"));
-        assert!(session.contains_turn(&format!("resp_{}", MAX_STORED_TURNS + 19)));
+        assert_eq!(session.turns.len(), MAX_STORED_TURNS);
+        assert!(!session.turns.contains("resp_0"));
+        assert!(!session.turns.contains("resp_19"));
+        assert!(session.turns.contains("resp_20"));
+        assert!(session
+            .turns
+            .contains(&format!("resp_{}", MAX_STORED_TURNS + 19)));
     }
 
     #[test]
@@ -1049,6 +1177,9 @@ data: [DONE]
             turn_state: ActiveTurnState::Streaming(Box::new(ActiveTurn {
                 response_id: Some("resp_hang".to_string()),
                 completed_response_id: None,
+                failed: false,
+                deltas_emitted: 0,
+                persist_shared: false,
                 model: "hang".to_string(),
                 ws_turn: 1,
                 previous_response_id: None,
@@ -1099,6 +1230,9 @@ data: [DONE]
             turn_state: ActiveTurnState::Streaming(Box::new(ActiveTurn {
                 response_id: Some("resp_busy".to_string()),
                 completed_response_id: None,
+                failed: false,
+                deltas_emitted: 0,
+                persist_shared: false,
                 model: "gpt-4o-mini".to_string(),
                 ws_turn: 1,
                 previous_response_id: None,
@@ -1159,6 +1293,9 @@ data: [DONE]
             turn_state: ActiveTurnState::Streaming(Box::new(ActiveTurn {
                 response_id: None,
                 completed_response_id: None,
+                failed: false,
+                deltas_emitted: 0,
+                persist_shared: false,
                 model: "gpt-4o-mini".to_string(),
                 ws_turn: 1,
                 previous_response_id: None,
@@ -1175,7 +1312,9 @@ data: [DONE]
 
         // Exhaust stream so turn completion records `resp_done_1` in WsSessionState.
         let _ = timeout(Duration::from_millis(20), proto.next_outbound(&ctx)).await;
-        assert!(proto.session.contains_turn("resp_done_1"));
+        assert!(proto
+            .session
+            .is_available(&ctx.state.shared_responses, "resp_done_1"));
     }
 
     #[tokio::test]
@@ -1194,6 +1333,7 @@ data: [DONE]
             config: Arc::clone(&ctx.state.config),
             registry: Arc::new(bundled),
             ws_shutdown: WsShutdown::new(),
+            shared_responses: Default::default(),
         });
 
         let mut proto = OpenAiResponsesProtocol::default();
@@ -1246,5 +1386,91 @@ data: [DONE]
         assert!(texts
             .last()
             .is_some_and(|t| t.contains("response.completed")));
+    }
+
+    #[test]
+    fn rewrite_recorded_response_id_updates_events_and_preserves_parent() {
+        let created = rewrite_recorded_response_id(
+            r#"{"type":"response.created","response":{"id":"resp_recorded_1","previous_response_id":"resp_parent_0"}}"#.to_string(),
+            "resp_fresh_9",
+        );
+        let c_val: Value = serde_json::from_str(&created).unwrap();
+        assert_eq!(c_val["response"]["id"], "resp_fresh_9");
+        assert_eq!(c_val["response"]["previous_response_id"], "resp_parent_0");
+
+        let delta = rewrite_recorded_response_id(
+            r#"{"type":"response.output_text.delta","item_id":"msg_rec_1","response_id":"resp_recorded_1","delta":"hi"}"#.to_string(),
+            "resp_fresh_9",
+        );
+        let d_val: Value = serde_json::from_str(&delta).unwrap();
+        assert_eq!(d_val["item_id"], "msg_rec_1");
+        assert_eq!(d_val["response_id"], "resp_fresh_9");
+
+        let plain_delta = r#"{"type":"response.output_text.delta","delta":"hello"}"#;
+        assert_eq!(
+            rewrite_recorded_response_id(plain_delta.to_string(), "resp_fresh_9"),
+            plain_delta
+        );
+
+        let completed = rewrite_recorded_response_id(
+            r#"{"type":"response.completed","response":{"id":"resp_recorded_1","status":"completed"}}"#.to_string(),
+            "resp_fresh_9",
+        );
+        let f_val: Value = serde_json::from_str(&completed).unwrap();
+        assert_eq!(f_val["response"]["id"], "resp_fresh_9");
+    }
+
+    #[tokio::test]
+    async fn failed_chained_turn_evicts_parent_from_connection_cache() {
+        let ctx = test_ws_context();
+        ctx.state.shared_responses.record("resp_parent_shared");
+
+        let mut proto = OpenAiResponsesProtocol::default();
+        proto.session.record_turn("resp_parent_local");
+
+        // Chained turn emitting response.failed evicts parent (even when also stored globally).
+        proto.turn_state = ActiveTurnState::Streaming(Box::new(ActiveTurn {
+            response_id: Some("resp_child_fail".to_string()),
+            completed_response_id: None,
+            failed: false,
+            deltas_emitted: 0,
+            persist_shared: false,
+            model: "fail".to_string(),
+            ws_turn: 2,
+            previous_response_id: Some("resp_parent_shared".to_string()),
+            stream: Box::pin(stream::iter(vec![TurnItem::Text(
+                r#"{"type":"response.failed","response":{"id":"resp_child_fail","status":"failed"}}"#
+                    .to_string(),
+            )])),
+        }));
+        let out = proto.next_outbound(&ctx).await.unwrap();
+        assert!(matches!(out, WsOutbound::Text(ref t) if t.contains("response.failed")));
+        assert!(!proto
+            .session
+            .is_available(&ctx.state.shared_responses, "resp_parent_shared"));
+        // Another fresh connection still sees the store:true parent.
+        assert!(WsSessionState::default()
+            .is_available(&ctx.state.shared_responses, "resp_parent_shared"));
+
+        // Chained turn emitting `error` evicts local parent too.
+        proto.turn_state = ActiveTurnState::Streaming(Box::new(ActiveTurn {
+            response_id: None,
+            completed_response_id: None,
+            failed: false,
+            deltas_emitted: 0,
+            persist_shared: false,
+            model: "error".to_string(),
+            ws_turn: 3,
+            previous_response_id: Some("resp_parent_local".to_string()),
+            stream: Box::pin(stream::iter(vec![TurnItem::Text(
+                r#"{"type":"error","status":429,"error":{"code":"rate_limit_exceeded"}}"#
+                    .to_string(),
+            )])),
+        }));
+        let err = proto.next_outbound(&ctx).await.unwrap();
+        assert!(matches!(err, WsOutbound::Text(ref t) if t.contains("rate_limit_exceeded")));
+        assert!(!proto
+            .session
+            .is_available(&ctx.state.shared_responses, "resp_parent_local"));
     }
 }

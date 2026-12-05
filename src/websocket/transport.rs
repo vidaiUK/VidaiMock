@@ -1307,6 +1307,7 @@ mod tests {
             config: Arc::new(AppConfig::for_embedded(std::path::Path::new("."), false).unwrap()),
             registry: Arc::new(ProviderRegistry::new()),
             ws_shutdown: WsShutdown::new(),
+            shared_responses: Default::default(),
         });
         let ctx = WsContext {
             state,

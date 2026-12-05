@@ -628,6 +628,17 @@ async fn ws_cancel_emits_rendered_cancel_template_and_preserves_socket() {
         terminal["response"]["incomplete_details"]["reason"],
         "client_cancel"
     );
+    let cancel_usage = &terminal["response"]["usage"];
+    let in_tok = cancel_usage["input_tokens"]
+        .as_u64()
+        .expect("cancel event usage.input_tokens required");
+    let out_tok = cancel_usage["output_tokens"]
+        .as_u64()
+        .expect("cancel event usage.output_tokens required");
+    assert!(in_tok > 0);
+    assert_eq!(cancel_usage["total_tokens"], in_tok + out_tok);
+    assert!(cancel_usage["input_tokens_details"]["cached_tokens"].is_u64());
+    assert!(cancel_usage["output_tokens_details"]["reasoning_tokens"].is_u64());
     assert!(
         cancel_tail
             .iter()
@@ -1016,5 +1027,103 @@ async fn ws_close_codes_1009_1007_and_1002() {
     drop(tcp_proto);
     wait_until_zero_connections(&server).await;
 
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ws_failed_or_error_chained_turn_evicts_parent_id() {
+    let server = start_server(ServerOpts::default()).await;
+    let mut ws = connect_ws(&server, &[]).await;
+
+    // 1. Response.failed evicts parent response_id (even when created with store: true).
+    send_json(
+        &mut ws,
+        &json!({
+            "type": "response.create",
+            "model": "gpt-4o-mini",
+            "store": true,
+            "input": "Parent A"
+        }),
+    )
+    .await;
+    let parent_a_turn = read_turn_events(&mut ws).await;
+    let parent_a_id = parent_a_turn.last().unwrap()["response"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    send_json(
+        &mut ws,
+        &json!({
+            "type": "response.create",
+            "model": "fail",
+            "previous_response_id": parent_a_id,
+            "input": "Child fails"
+        }),
+    )
+    .await;
+    let fail_turn = read_turn_events(&mut ws).await;
+    assert_eq!(fail_turn.last().unwrap()["type"], "response.failed");
+
+    send_json(
+        &mut ws,
+        &json!({
+            "type": "response.create",
+            "model": "gpt-4o-mini",
+            "previous_response_id": parent_a_id,
+            "input": "Retry against evicted parent A"
+        }),
+    )
+    .await;
+    let err_a = read_turn_events(&mut ws).await;
+    assert_eq!(err_a[0]["type"], "error");
+    assert_eq!(err_a[0]["error"]["code"], "previous_response_not_found");
+
+    // 2. Standalone error event (`model: "error"`) also evicts parent response_id.
+    send_json(
+        &mut ws,
+        &json!({
+            "type": "response.create",
+            "model": "gpt-4o-mini",
+            "input": "Parent B"
+        }),
+    )
+    .await;
+    let parent_b_turn = read_turn_events(&mut ws).await;
+    let parent_b_id = parent_b_turn.last().unwrap()["response"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    send_json(
+        &mut ws,
+        &json!({
+            "type": "response.create",
+            "model": "error",
+            "previous_response_id": parent_b_id,
+            "input": "Child hits error"
+        }),
+    )
+    .await;
+    let error_turn = read_turn_events(&mut ws).await;
+    assert_eq!(error_turn[0]["type"], "error");
+    assert_eq!(error_turn[0]["error"]["code"], "rate_limit_exceeded");
+
+    send_json(
+        &mut ws,
+        &json!({
+            "type": "response.create",
+            "model": "gpt-4o-mini",
+            "previous_response_id": parent_b_id,
+            "input": "Retry against evicted parent B"
+        }),
+    )
+    .await;
+    let err_b = read_turn_events(&mut ws).await;
+    assert_eq!(err_b[0]["type"], "error");
+    assert_eq!(err_b[0]["error"]["code"], "previous_response_not_found");
+
+    ws.close(None).await.unwrap();
+    wait_until_zero_connections(&server).await;
     server.shutdown().await.unwrap();
 }

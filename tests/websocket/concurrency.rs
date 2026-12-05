@@ -84,6 +84,122 @@ async fn ws_sessions_are_isolated_across_concurrent_connections() {
 }
 
 #[tokio::test]
+async fn ws_store_true_response_chains_across_sockets() {
+    let server = start_server(ServerOpts::default()).await;
+
+    // Socket 1 creates stored normal + stored warmup responses plus an unstored response.
+    let mut ws1 = connect_ws(&server, &[]).await;
+    send_json(
+        &mut ws1,
+        &json!({
+            "type": "response.create",
+            "model": "gpt-4o",
+            "store": true,
+            "input": "Stored across sockets"
+        }),
+    )
+    .await;
+    let t1 = read_turn_events(&mut ws1).await;
+    let stored_id = t1.last().unwrap()["response"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    send_json(
+        &mut ws1,
+        &json!({
+            "type": "response.create",
+            "model": "gpt-4o",
+            "store": true,
+            "generate": false,
+            "input": "Warmup stored across sockets"
+        }),
+    )
+    .await;
+    let t2 = read_turn_events(&mut ws1).await;
+    let stored_warmup_id = t2.last().unwrap()["response"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    send_json(
+        &mut ws1,
+        &json!({
+            "type": "response.create",
+            "model": "gpt-4o",
+            "store": false,
+            "input": "Ephemeral connection-only"
+        }),
+    )
+    .await;
+    let t3 = read_turn_events(&mut ws1).await;
+    let ephemeral_id = t3.last().unwrap()["response"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    ws1.close(None).await.unwrap();
+    wait_until_zero_connections(&server).await;
+
+    // Socket 2 chains to both store:true IDs from Socket 1, while store:false stays isolated.
+    let mut ws2 = connect_ws(&server, &[]).await;
+    send_json(
+        &mut ws2,
+        &json!({
+            "type": "response.create",
+            "model": "gpt-4.1",
+            "previous_response_id": stored_id,
+            "input": "Follow up on stored response"
+        }),
+    )
+    .await;
+    let chain1 = read_turn_events(&mut ws2).await;
+    assert_eq!(chain1.last().unwrap()["type"], "response.completed");
+    assert_eq!(
+        chain1.last().unwrap()["response"]["previous_response_id"],
+        stored_id
+    );
+
+    send_json(
+        &mut ws2,
+        &json!({
+            "type": "response.create",
+            "model": "gpt-4.1",
+            "previous_response_id": stored_warmup_id,
+            "input": "Follow up on stored warmup"
+        }),
+    )
+    .await;
+    let chain2 = read_turn_events(&mut ws2).await;
+    assert_eq!(chain2.last().unwrap()["type"], "response.completed");
+    assert_eq!(
+        chain2.last().unwrap()["response"]["previous_response_id"],
+        stored_warmup_id
+    );
+
+    send_json(
+        &mut ws2,
+        &json!({
+            "type": "response.create",
+            "model": "gpt-4.1",
+            "previous_response_id": ephemeral_id,
+            "input": "Should fail"
+        }),
+    )
+    .await;
+    let err_ephemeral = read_turn_events(&mut ws2).await;
+    assert_eq!(err_ephemeral[0]["type"], "error");
+    assert_eq!(
+        err_ephemeral[0]["error"]["code"],
+        "previous_response_not_found"
+    );
+
+    ws2.close(None).await.unwrap();
+    wait_until_zero_connections(&server).await;
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn ws_processes_ping_immediately_during_slow_stream() {
     let server = start_server(ServerOpts::default()).await;
     // Slow enough trickle (~4s+ full turn) so Pong arrives cleanly before `response.completed`,
