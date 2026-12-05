@@ -34,10 +34,18 @@ use axum::{
     middleware::{self, Next},
     response::IntoResponse,
     routing::{any, get, post},
+    serve::ListenerExt,
     Extension, Router,
 };
 use metrics_exporter_prometheus::PrometheusHandle;
 use tower_http::trace::TraceLayer;
+
+/// Configure per-socket options (`TCP_NODELAY`) on newly accepted TCP connections.
+pub fn configure_accepted_socket(tcp_stream: &mut tokio::net::TcpStream) {
+    if let Err(e) = tcp_stream.set_nodelay(true) {
+        tracing::trace!("failed to set TCP_NODELAY on incoming connection: {e}");
+    }
+}
 
 pub async fn start_server(
     config: AppConfig,
@@ -62,14 +70,24 @@ pub async fn start_server(
     let mut config = config;
     config.port = local_addr.port();
 
-    let app = create_app(config, Some(metrics_handle), registry).await;
+    let ws_shutdown = crate::websocket::WsShutdown::new();
+    let app =
+        create_app_with_shutdown(config, Some(metrics_handle), registry, ws_shutdown.clone()).await;
 
     println!("🚀 VidaiMock is running at http://{}", local_addr);
     tracing::info!("Listening on {}", local_addr);
 
+    let listener = listener.tap_io(configure_accepted_socket);
+
+    let shutdown_trigger = ws_shutdown.clone();
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            shutdown_trigger.trigger();
+        })
         .await?;
+
+    ws_shutdown.wait_closed().await;
 
     Ok(())
 }
@@ -79,11 +97,28 @@ pub async fn create_app(
     metrics_handle: Option<PrometheusHandle>,
     registry: Arc<crate::provider::ProviderRegistry>,
 ) -> Router {
+    create_app_with_shutdown(
+        config,
+        metrics_handle,
+        registry,
+        crate::websocket::WsShutdown::new(),
+    )
+    .await
+}
+
+pub async fn create_app_with_shutdown(
+    config: AppConfig,
+    metrics_handle: Option<PrometheusHandle>,
+    registry: Arc<crate::provider::ProviderRegistry>,
+    ws_shutdown: crate::websocket::WsShutdown,
+) -> Router {
     // Legacy support logic removed as we fully transition to providers for content types too
 
     let state = Arc::new(AppState {
         config: Arc::new(config.clone()),
         registry,
+        ws_shutdown,
+        shared_responses: Default::default(),
     });
 
     let mut app = Router::new()
@@ -119,7 +154,10 @@ pub async fn create_app(
     register_default!("/v1/models", get, models_handler);
     register_default!("/v1/embeddings", post, mock_handler);
     register_default!("/v1/images/generations", post, mock_handler);
-    register_default!("/v1/responses", post, mock_handler);
+    if !registered_paths.contains("/v1/responses") {
+        app = app.route("/v1/responses", get(mock_handler).post(mock_handler));
+        registered_paths.insert("/v1/responses".to_string());
+    }
     register_default!("/v1/moderations", post, mock_handler);
 
     // Error simulator
@@ -284,6 +322,7 @@ mod tests {
             methods: None,
             body_encoding: None,
             scenarios: None,
+            websocket: None,
         };
         registry.add_provider(config).unwrap();
         Arc::new(registry)
@@ -416,6 +455,7 @@ mod tests {
                 methods: None,
                 body_encoding: None,
                 scenarios: None,
+                websocket: None,
             })
             .unwrap();
 
@@ -435,6 +475,7 @@ mod tests {
                 methods: None,
                 body_encoding: None,
                 scenarios: None,
+                websocket: None,
             })
             .unwrap();
 
@@ -454,6 +495,7 @@ mod tests {
                 methods: None,
                 body_encoding: None,
                 scenarios: None,
+                websocket: None,
             })
             .unwrap();
 

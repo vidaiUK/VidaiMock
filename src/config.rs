@@ -302,14 +302,14 @@ mod tests {
 
     #[test]
     fn test_cli_port_override() {
-        let args = Cli::parse_from(&["mock-server", "--port", "9999"]);
+        let args = Cli::parse_from(["mock-server", "--port", "9999"]);
         let config = AppConfig::build_config(args).unwrap();
         assert_eq!(config.port, 9999);
     }
 
     #[test]
     fn test_cli_latency_mode_override() {
-        let args = Cli::parse_from(&["mock-server", "--mode", "realistic", "--latency", "100"]);
+        let args = Cli::parse_from(["mock-server", "--mode", "realistic", "--latency", "100"]);
         let config = AppConfig::build_config(args).unwrap();
         assert_eq!(config.latency.mode, "realistic");
         assert_eq!(config.latency.base_ms, 100);
@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn test_cli_endpoints_override() {
-        let args = Cli::parse_from(&[
+        let args = Cli::parse_from([
             "mock-server",
             "--endpoints",
             "/custom1,/custom2",
@@ -334,7 +334,7 @@ mod tests {
 
     #[test]
     fn test_cli_endpoints_with_formats() {
-        let args = Cli::parse_from(&[
+        let args = Cli::parse_from([
             "mock-server",
             "--endpoints",
             "/v1/chat:openai,/v1/test:echo",
@@ -351,7 +351,7 @@ mod tests {
     /// any existing user).
     #[test]
     fn test_isolated_defaults_to_false() {
-        let args = Cli::parse_from(&["mock-server"]);
+        let args = Cli::parse_from(["mock-server"]);
         let config = AppConfig::build_config(args).unwrap();
         assert!(!config.isolated, "isolated must default to false");
     }
@@ -360,7 +360,7 @@ mod tests {
     /// that was false; CLI flag wins).
     #[test]
     fn test_isolated_cli_flag_enables() {
-        let args = Cli::parse_from(&["mock-server", "--isolated"]);
+        let args = Cli::parse_from(["mock-server", "--isolated"]);
         let config = AppConfig::build_config(args).unwrap();
         assert!(config.isolated, "--isolated must enable the flag");
     }

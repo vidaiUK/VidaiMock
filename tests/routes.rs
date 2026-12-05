@@ -30,6 +30,15 @@ async fn server() -> MockServer {
         .unwrap()
 }
 
+async fn server_with_dir(dir: &std::path::Path) -> MockServer {
+    MockServer::builder()
+        .bind("127.0.0.1:0")
+        .config_dir(dir)
+        .start()
+        .await
+        .unwrap()
+}
+
 fn client() -> reqwest::Client {
     reqwest::Client::new()
 }
@@ -403,4 +412,159 @@ async fn images_honour_n_and_report_usage_for_gpt_image() {
     )
     .await;
     assert_eq!(v["data"].as_array().unwrap().len(), 1, "{v}");
+}
+
+#[tokio::test]
+async fn responses_post_ignores_websocket_scenario_model_names() {
+    let s = server().await;
+    let url = format!("{}/v1/responses", s.base_url());
+
+    // Plain HTTP POST /v1/responses (non-streaming and streaming) with WebSocket scenario
+    // model names must preserve normal HTTP mock behavior rather than triggering WS faults.
+    for model in [
+        "fail",
+        "error",
+        "hang",
+        "drop",
+        "slow",
+        "fragmented",
+        "split",
+        "echo",
+        "recall",
+    ] {
+        let non_stream = client()
+            .post(&url)
+            .json(&json!({
+                "model": model,
+                "previous_response_id": "resp_prev_http",
+                "input": "normal http check"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(non_stream.status(), 200, "model={model} non-streaming");
+        assert!(non_stream
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("req_")));
+        let body = json_of(non_stream).await;
+        assert_eq!(body["object"], "response");
+        assert_eq!(body["status"], "completed");
+        assert_eq!(body["model"], model);
+        assert_eq!(body["previous_response_id"], "resp_prev_http");
+
+        let stream_resp = client()
+            .post(&url)
+            .json(&json!({
+                "model": model,
+                "previous_response_id": "resp_prev_sse",
+                "input": "normal streaming http check",
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stream_resp.status(), 200, "model={model} streaming");
+        let sse = stream_resp.text().await.unwrap();
+        assert!(
+            sse.contains("event: response.created"),
+            "HTTP stream for model={model} must contain response.created:\n{sse}"
+        );
+        assert!(
+            sse.contains("event: response.completed"),
+            "HTTP stream for model={model} must finish with response.completed:\n{sse}"
+        );
+        assert!(
+            !sse.contains("event: response.failed"),
+            "HTTP stream for model={model} must not trigger WS fail outcome:\n{sse}"
+        );
+        assert!(sse.contains("\"previous_response_id\":\"resp_prev_sse\""));
+    }
+
+    // Unknown X-Vidai-Scenario header on POST /v1/responses preserves normal 200 OK behavior.
+    let unknown_scn = client()
+        .post(&url)
+        .header("X-Vidai-Scenario", "nonexistent-scenario-id")
+        .json(&json!({"model": "gpt-4o-mini", "input": "hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_scn.status(), 200);
+    let unknown_body = json_of(unknown_scn).await;
+    assert_eq!(unknown_body["status"], "completed");
+}
+
+#[tokio::test]
+async fn responses_post_subpaths_remain_matched() {
+    let s = server().await;
+
+    for path in [
+        "/v1/responses/resp_123/cancel",
+        "/v1/responses/resp_123/compact",
+        "/v1/responses/resp_123/input_tokens",
+        "/v1/responses/input_tokens",
+    ] {
+        let resp = client()
+            .post(format!("{}{}", s.base_url(), path))
+            .json(&json!({"model": "gpt-4o-mini", "input": "subpath"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "POST {path} must return 200 OK");
+        let body = json_of(resp).await;
+        assert_eq!(body["object"], "response", "POST {path}: {body}");
+        assert_eq!(body["status"], "completed", "POST {path}: {body}");
+        assert!(
+            body["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("resp_")),
+            "POST {path}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_non_streaming_error_retry_after_header() {
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/http_non_streaming_err_scn");
+    let s = server_with_dir(&fixture).await;
+
+    // Non-streaming scenario `outcome: "error"` (429) populates `status_code` before response_headers.
+    let scn_resp = client()
+        .post(format!("{}/v1/err-scn", s.base_url()))
+        .json(&json!({"model": "ratelimit", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(scn_resp.status(), 429);
+    assert_eq!(
+        scn_resp
+            .headers()
+            .get("retry-after")
+            .expect("retry-after header must render on non-streaming scenario error")
+            .to_str()
+            .unwrap(),
+        "2"
+    );
+
+    // Standard non-streaming error via X-Mock-Status: 429 on /v1/responses returns OpenAI error JSON + Retry-After + x-request-id.
+    let http_resp = client()
+        .post(format!("{}/v1/responses", s.base_url()))
+        .header("X-Mock-Status", "429")
+        .json(&json!({"model": "gpt-4o-mini", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_resp.status(), 429);
+    assert_eq!(http_resp.headers().get("retry-after").unwrap(), "2");
+    assert!(http_resp
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("req_")));
+    let err_json = json_of(http_resp).await;
+    assert!(err_json["error"]["message"].is_string(), "{err_json}");
+
+    s.shutdown().await.unwrap();
 }

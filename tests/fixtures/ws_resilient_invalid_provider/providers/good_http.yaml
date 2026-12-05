@@ -1,0 +1,3 @@
+name: "good-http-provider"
+matcher: "^/v1/good$"
+response_template: "good/ok.json.j2"

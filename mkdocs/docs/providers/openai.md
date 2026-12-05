@@ -45,7 +45,7 @@ curl -N http://localhost:8100/v1/chat/completions \
 
 See [Streaming](../streaming.md) for the full framing contract.
 
-## Responses API — `POST /v1/responses`
+## Responses API — `POST /v1/responses` & WebSocket `GET /v1/responses`
 
 OpenAI's newer unified surface. Non-streaming returns the typed `output[]`
 envelope; streaming emits the typed event lifecycle
@@ -61,6 +61,16 @@ curl http://localhost:8100/v1/responses -H "Content-Type: application/json" \
 curl -N http://localhost:8100/v1/responses -H "Content-Type: application/json" \
   -d '{"model": "gpt-4o-mini", "input": "Say hello", "stream": true}'
 ```
+
+### WebSocket mode (`ws://.../v1/responses`)
+
+`GET /v1/responses` also accepts WebSocket upgrades (including `OpenAI-Beta: responses_websockets=...` headers used by Codex and OpenAI SDKs):
+
+- Send `{"type": "response.create", ...}` text frames and receive each Responses API lifecycle event as an individual JSON text frame.
+- **Multi-turn continuation:** pass `previous_response_id` on subsequent frames on the same socket to validate prior response lineage (without inheriting prior `model`, `instructions`, or `tools`) and terminate tool loops when `function_call_output` items arrive.
+- **Warmup / prewarm:** send `response.create` with `"generate": false, "input": [], "store": false` to cache a `response_id` and compute prompt tokens without emitting assistant text or tool calls.
+- **10 `model`-selected scenarios (`config/providers/openai_responses.yaml`):** `default`, `fail`, `error`, `slow`, `echo`, `recall`, `hang`, `drop`, `fragmented`, and `split`.
+- **Error & handshake testing:** invalid JSON, binary frames, or unknown `previous_response_id` values emit structured `{"type": "error", ...}` WebSocket frames (unknown client event types are ignored). Pre-upgrade `X-Mock-Status` / `?chaos_status=` / `X-Vidai-Scenario: error` requests reject before `101` with OpenAI JSON error bodies (and `Retry-After: 2` on `429`/`503`); unsupported `Sec-WebSocket-Version` returns `426` (`Sec-WebSocket-Version: 13`), invalid/missing handshake headers return `400`, and plain `GET /v1/responses` returns `405`.
 
 ## Embeddings — `POST /v1/embeddings`
 

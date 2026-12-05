@@ -1,0 +1,28 @@
+name: "openai-responses"
+matcher: "^/v1/responses$"
+response_template: "openai/responses.json.j2"
+error_template: "openai/error.json.j2"
+request_mapping:
+  model: "{{ json.model | default(value='gpt-4o-mini') }}"
+scenarios:
+  key: "{{ json.model | default(value='') }}"
+  fallback_to_provider: true
+  definitions:
+    default:
+      response_model: "{{ model }}-2026"
+      input_tokens: "142"
+      output_tokens: "19"
+websocket:
+  enabled: true
+  protocol: "openai-responses"
+  warmup_template: "openai/responses_stream/warmup.j2"
+stream:
+  enabled: true
+  frame_format: raw
+  lifecycle:
+    on_start:
+      template_path: "openai/responses_stream/start.j2"
+    on_chunk:
+      template_path: "openai/responses_stream/delta.j2"
+    on_stop:
+      template_path: "openai/responses_stream/stop.j2"

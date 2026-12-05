@@ -1,0 +1,6 @@
+name: "ws-no-warmup"
+matcher: "^/v1/responses$"
+response_body: '{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}'
+websocket:
+  enabled: true
+  protocol: "openai-responses"
