@@ -71,6 +71,10 @@ curl -N http://localhost:8100/v1/responses -H "Content-Type: application/json" \
 - **Warmup / prewarm:** send `response.create` with `"generate": false, "input": [], "store": false` to cache a `response_id` and compute prompt tokens without emitting assistant text or tool calls.
 - **10 `model`-selected scenarios (`config/providers/openai_responses.yaml`):** `default`, `fail`, `error`, `slow`, `echo`, `recall`, `hang`, `drop`, `fragmented`, and `split`.
 - **Error & handshake testing:** invalid JSON, binary frames, or unknown `previous_response_id` values emit structured `{"type": "error", ...}` WebSocket frames (unknown client event types are ignored). Pre-upgrade `X-Mock-Status` / `?chaos_status=` / `X-Vidai-Scenario: error` requests reject before `101` with OpenAI JSON error bodies (and `Retry-After: 2` on `429`/`503`); unsupported `Sec-WebSocket-Version` returns `426` (`Sec-WebSocket-Version: 13`), invalid/missing handshake headers return `400`, and plain `GET /v1/responses` returns `405`.
+- **Connection failure modes (`websocket.connection`):** `refuse_status`, `bad_accept`, and `close_after_turns` with `close_timing` (`after_turn` or `next_turn`), `close_code` and `close_reason`. Each is a template rendered once per socket from the handshake's `headers`, `path` and `query`, so a separate provider on its own path can carry each failure mode.
+- **Scripted faults in scenario files:** `:vidai-ping`, `:vidai-close [code] [reason]`, `:vidai-cut` and `:vidai-hang`, alongside `:vidai-delay` and `:vidai-split`. See [Scenario playback](../streaming.md#scenario-playback).
+- **Recorded playback:** each replayed turn gets a fresh `resp_` id and reports the request's own `previous_response_id`.
+- **Seeing what arrived:** with `--seen`, every client message is listed at `GET /seen` with its connection id.
 
 ## Embeddings — `POST /v1/embeddings`
 

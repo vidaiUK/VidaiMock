@@ -56,7 +56,7 @@ use super::create_protocol;
 use super::protocol::{WsAction, WsContext, WsInbound, WsOutbound};
 use crate::handlers::{
     apply_latency, apply_request_mapping, apply_response_headers, headers_to_map, path_segments_of,
-    render_error_response, resolve_status_code, roll_chaos, AppState, ChaosOutcome,
+    render_error_response, render_inline, resolve_status_code, roll_chaos, AppState, ChaosOutcome,
 };
 use crate::provider::ProviderConfig;
 use crate::replacer::Replacer;
@@ -344,6 +344,14 @@ pub(crate) async fn handle_upgrade(
         return ensure_ws_426_version_header(resp);
     }
 
+    let connection = ConnectionBehaviour::render(&state, &provider, &ctx);
+    if let Some(status) = connection.refuse_status {
+        ctx.insert("status_code", &status.as_u16());
+        return ensure_ws_426_version_header(render_error_response(
+            &state, &provider, status, &mut ctx,
+        ));
+    }
+
     let key = match validate_handshake(&parts.method, &parts.headers) {
         Ok(k) => k,
         Err(resp) => return ensure_ws_426_version_header(*resp),
@@ -373,7 +381,13 @@ pub(crate) async fn handle_upgrade(
             .into_response();
     };
 
-    let accept = compute_accept_key(&key);
+    let accept = if connection.bad_accept {
+        // Valid base64 of the right length, but not the RFC 6455 value: a
+        // conforming client must fail the handshake.
+        compute_accept_key(&format!("{key}-vidaimock-bad-accept"))
+    } else {
+        compute_accept_key(&key)
+    };
     let mut resp = Response::new(Body::empty());
     *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     resp.headers_mut()
@@ -393,6 +407,12 @@ pub(crate) async fn handle_upgrade(
     ctx.insert("status_code", &StatusCode::SWITCHING_PROTOCOLS.as_u16());
     apply_non_hop_headers(resp.headers_mut(), &provider, &ctx, &state);
 
+    let ws_origin = state.recorder.ws_origin(
+        parts.method.as_str(),
+        path,
+        parts.uri.query(),
+        &parts.headers,
+    );
     let ws_ctx = WsContext {
         state: Arc::clone(&state),
         provider,
@@ -400,6 +420,8 @@ pub(crate) async fn handle_upgrade(
         header_map,
         query_params,
         path_segments,
+        ws_origin,
+        close_plan: connection.close_plan,
     };
     let ws_config = build_websocket_config(state.config.max_body_mb);
     let shutdown = state.ws_shutdown.clone();
@@ -430,6 +452,57 @@ pub(crate) async fn handle_upgrade(
     shutdown.attach_abort(task_id, handle.abort_handle());
 
     resp
+}
+
+/// `websocket.connection`, rendered once for this upgrade.
+#[derive(Debug, Default)]
+struct ConnectionBehaviour {
+    refuse_status: Option<StatusCode>,
+    bad_accept: bool,
+    close_plan: Option<super::protocol::ClosePlan>,
+}
+
+impl ConnectionBehaviour {
+    fn render(state: &AppState, provider: &ProviderConfig, ctx: &tera::Context) -> Self {
+        let Some(conn) = provider
+            .websocket
+            .as_ref()
+            .and_then(|w| w.connection.as_ref())
+        else {
+            return Self::default();
+        };
+        let render = |tpl: &Option<String>| -> String {
+            tpl.as_deref()
+                .map(|t| render_inline(&state.registry, t, ctx).trim().to_string())
+                .unwrap_or_default()
+        };
+        let refuse_status = render(&conn.refuse_status)
+            .parse::<u16>()
+            .ok()
+            .and_then(|c| StatusCode::from_u16(c).ok())
+            .filter(|s| s.is_client_error() || s.is_server_error());
+        let bad_accept = matches!(
+            render(&conn.bad_accept).to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes"
+        );
+        let close_plan = render(&conn.close_after_turns)
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(|after_turns| super::protocol::ClosePlan {
+                after_turns,
+                during_next_turn: render(&conn.close_timing).eq_ignore_ascii_case("next_turn"),
+                close: super::protocol::CloseSpec {
+                    code: render(&conn.close_code).parse().unwrap_or(1000),
+                    reason: render(&conn.close_reason),
+                },
+            });
+        Self {
+            refuse_status,
+            bad_accept,
+            close_plan,
+        }
+    }
 }
 
 fn ensure_ws_426_version_header(mut resp: Response) -> Response {
@@ -601,6 +674,9 @@ async fn run_transport(
             frame = ws.next() => {
                 match frame {
                     Some(Ok(Message::Text(text))) => {
+                        if let Some(origin) = &ctx.ws_origin {
+                            ctx.state.recorder.record_ws(origin, text.as_bytes());
+                        }
                         match protocol.on_message(WsInbound::Text(text.to_string()), &ctx).await {
                             WsAction::Continue => {}
                             WsAction::Close => {
@@ -612,6 +688,9 @@ async fn run_transport(
                         }
                     }
                     Some(Ok(Message::Binary(bytes))) => {
+                        if let Some(origin) = &ctx.ws_origin {
+                            ctx.state.recorder.record_ws(origin, &bytes);
+                        }
                         match protocol.on_message(WsInbound::Binary(bytes.to_vec()), &ctx).await {
                             WsAction::Continue => {}
                             WsAction::Close => {
@@ -854,9 +933,22 @@ async fn send_outbound<S: AsyncRead + AsyncWrite + Unpin>(
             ws.get_mut().set_write_chunk_limit(limit);
             SendOutcome::Continue
         }
-        WsOutbound::Close => {
+        WsOutbound::Ping => {
+            if let Err(reason) =
+                ws_send_bounded(ws, Message::Ping(Vec::new().into()), shutdown_rx).await
+            {
+                tracing::debug!(provider = %ctx.provider.name, reason, "WebSocket ping stopped");
+                return SendOutcome::Break;
+            }
+            SendOutcome::Continue
+        }
+        WsOutbound::Close(spec) => {
             ws.get_mut().set_write_chunk_limit(None);
-            let _ = ws_close_bounded(ws, None, shutdown_rx).await;
+            let frame = spec.map(|s| CloseFrame {
+                code: CloseCode::from(s.code),
+                reason: s.reason.into(),
+            });
+            let _ = ws_close_bounded(ws, frame, shutdown_rx).await;
             SendOutcome::Break
         }
         WsOutbound::DropAbrupt => SendOutcome::DropAbrupt,
@@ -1308,6 +1400,7 @@ mod tests {
             registry: Arc::new(ProviderRegistry::new()),
             ws_shutdown: WsShutdown::new(),
             shared_responses: Default::default(),
+            recorder: Default::default(),
         });
         let ctx = WsContext {
             state,
@@ -1316,6 +1409,8 @@ mod tests {
             header_map: HashMap::new(),
             query_params: HashMap::new(),
             path_segments: vec!["v1".to_string(), "responses".to_string()],
+            ws_origin: None,
+            close_plan: None,
         };
         let (_tx, mut shutdown_rx) = watch::channel(false);
 

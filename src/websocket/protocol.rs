@@ -37,10 +37,33 @@ pub(crate) enum WsInbound {
 #[derive(Debug, Clone)]
 pub(crate) enum WsOutbound {
     Text(String),
-    FragmentedText { payload: String, fragments: usize },
+    FragmentedText {
+        payload: String,
+        fragments: usize,
+    },
     SetWriteChunkLimit(Option<usize>),
-    Close,
+    /// Send a ping frame.
+    Ping,
+    /// Close the socket, with this code and reason when given.
+    Close(Option<CloseSpec>),
     DropAbrupt,
+}
+
+/// Close code and reason for a server-initiated close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CloseSpec {
+    pub code: u16,
+    pub reason: String,
+}
+
+/// `websocket.connection` close-after-N, rendered for one socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClosePlan {
+    /// Close after this many turns (always > 0).
+    pub after_turns: usize,
+    /// `false`: once turn N finishes; `true`: during turn N+1, after its first delta.
+    pub during_next_turn: bool,
+    pub close: CloseSpec,
 }
 
 /// Immediate control action returned by synchronous protocol hooks.
@@ -58,6 +81,11 @@ pub(crate) struct WsContext {
     pub header_map: HashMap<String, String>,
     pub query_params: HashMap<String, String>,
     pub path_segments: Vec<String>,
+    /// Handshake details for recording this connection's messages; `None`
+    /// when recording is off.
+    pub ws_origin: Option<crate::recorder::WsOrigin>,
+    /// Close-after-N for this socket, if configured.
+    pub close_plan: Option<ClosePlan>,
 }
 
 /// Lifecycle interface implemented by each WebSocket sub-protocol (e.g. OpenAI Responses).

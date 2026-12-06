@@ -24,16 +24,24 @@
  *   <id>.body    non-streaming body (also `.json`)
  *   <id>.status  optional status code
  *
- * Each stream event is its own network write. Two SSE comment directives,
- * stripped before sending, control timing and read boundaries:
+ * Each stream event is its own network write. SSE comment directives,
+ * stripped before sending, control timing, read boundaries and faults:
  *
- *   :vidai-delay <ms>   wait this long before sending the event
- *   :vidai-split        end the current write here, mid-event
+ *   :vidai-delay <ms>             wait this long before sending the event
+ *   :vidai-split                  end the current write here, mid-event
+ *   :vidai-ping                   WebSocket: send a ping frame (HTTP: ignored)
+ *   :vidai-close [code] [reason]  WebSocket: send a close frame (default 1000)
+ *                                 and end the connection; HTTP: end the stream
+ *   :vidai-cut                    drop the connection with no close or end
+ *   :vidai-hang                   stop sending; keep the connection open
+ *
+ * Ping, close, cut and hang act after the event they appear in has been
+ * sent; put one in its own blank-line-separated block to place it between
+ * events (a `:vidai-delay` in that block waits before acting).
  */
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
-use std::convert::Infallible;
 use std::time::Duration;
 
 use crate::handlers::{apply_response_headers, render_inline, render_path, AppState};
@@ -222,11 +230,61 @@ fn find(registry: &ProviderRegistry, dir: &str, id: &str, exts: &[&str]) -> Opti
 #[derive(Debug, Clone)]
 pub(crate) struct ScenarioEvent {
     pub delay: Option<Duration>,
-    /// Raw event lines with `:vidai-delay` / `:vidai-split` stripped, used by
+    /// Raw event lines with all `:vidai-*` directives stripped, used by
     /// non-SSE transports (such as WebSocket) to extract JSON payloads.
     pub text: String,
-    /// Pre-split SSE wire writes honoring `:vidai-split`.
+    /// Pre-split SSE wire writes honoring `:vidai-split`. Empty for a block
+    /// that holds only directives.
     pub writes: Vec<Write>,
+    /// Connection actions to take after this event has been sent.
+    pub actions: Vec<Directive>,
+}
+
+/// A connection-level action scripted with a `:vidai-*` directive.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Directive {
+    Ping,
+    Close { code: u16, reason: String },
+    Cut,
+    Hang,
+}
+
+impl Directive {
+    fn parse(line: &str) -> Option<Self> {
+        let line = line.trim();
+        if line == ":vidai-ping" {
+            return Some(Directive::Ping);
+        }
+        if line == ":vidai-cut" {
+            return Some(Directive::Cut);
+        }
+        if line == ":vidai-hang" {
+            return Some(Directive::Hang);
+        }
+        let rest = line.strip_prefix(":vidai-close")?;
+        if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+            return None;
+        }
+        let rest = rest.trim();
+        let (code, reason) = match rest.split_once(char::is_whitespace) {
+            Some((c, r)) => (c, r.trim()),
+            None => (rest, ""),
+        };
+        let code = if code.is_empty() {
+            1000
+        } else {
+            code.parse().unwrap_or(1000)
+        };
+        Some(Directive::Close {
+            code,
+            reason: reason.to_string(),
+        })
+    }
+}
+
+fn is_directive_line(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with(":vidai-delay") || t == ":vidai-split" || Directive::parse(t).is_some()
 }
 
 /// Transport-neutral result of resolving and rendering a scenario.
@@ -388,19 +446,23 @@ pub(crate) fn parse_events(script: &str) -> Vec<ScenarioEvent> {
         .into_iter()
         .map(|event| {
             let writes = sse_writes(&event);
-            let delay = writes.first().and_then(|w| w.delay);
+            let delay = event
+                .lines()
+                .find_map(|l| l.trim().strip_prefix(":vidai-delay"))
+                .and_then(|ms| ms.trim().parse::<u64>().ok())
+                .map(Duration::from_millis);
             let text = event
                 .lines()
                 .map(str::trim)
-                .filter(|line| {
-                    !line.is_empty() && !line.starts_with(":vidai-delay") && *line != ":vidai-split"
-                })
+                .filter(|line| !line.is_empty() && !is_directive_line(line))
                 .collect::<Vec<_>>()
                 .join("\n");
+            let actions = event.lines().filter_map(Directive::parse).collect();
             ScenarioEvent {
                 delay,
                 text,
                 writes,
+                actions,
             }
         })
         .collect()
@@ -413,6 +475,7 @@ pub(crate) fn sse_writes(script: &str) -> Vec<Write> {
     for event in split_events(script) {
         let mut delay = None;
         let mut current = String::new();
+        let mut wrote = false;
         for line in event.lines() {
             let trimmed = line.trim();
             if let Some(ms) = trimmed.strip_prefix(":vidai-delay") {
@@ -423,11 +486,17 @@ pub(crate) fn sse_writes(script: &str) -> Vec<Write> {
                         delay: delay.take(),
                         bytes: std::mem::take(&mut current).into_bytes(),
                     });
+                    wrote = true;
                 }
+            } else if Directive::parse(trimmed).is_some() {
+                // Acted on by the transport after the event; never sent as text.
             } else {
                 current.push_str(trimmed);
                 current.push('\n');
             }
+        }
+        if current.is_empty() && !wrote {
+            continue; // a block holding only directives sends nothing
         }
         current.push('\n'); // terminate the event
         writes.push(Write {
@@ -436,6 +505,15 @@ pub(crate) fn sse_writes(script: &str) -> Vec<Write> {
         });
     }
     writes
+}
+
+/// One step of an HTTP scenario stream.
+enum HttpStep {
+    Write(Write),
+    Sleep(Duration),
+    End,
+    Cut,
+    Hang,
 }
 
 /// Blank-line separated events, ignoring empty ones.
@@ -465,29 +543,65 @@ fn http_stream_response(
     aws: bool,
     aws_payload: Option<&str>,
 ) -> Response {
-    let writes: Vec<Write> = if aws {
-        let mode = crate::aws_event_stream::AwsPayload::from_config(aws_payload);
-        events
-            .into_iter()
-            .map(|ev| Write {
+    let mode = aws.then(|| crate::aws_event_stream::AwsPayload::from_config(aws_payload));
+    let mut steps: Vec<HttpStep> = Vec::new();
+    for ev in events {
+        let writes: Vec<Write> = match mode {
+            Some(mode) if !ev.text.is_empty() => vec![Write {
                 delay: ev.delay,
                 bytes: crate::aws_event_stream::AwsEventStreamEncoder::encode_template_output(
                     &ev.text, mode,
                 ),
-            })
-            .collect()
-    } else {
-        events.into_iter().flat_map(|ev| ev.writes).collect()
-    };
-
-    let stream =
-        futures::stream::unfold(writes.into_iter().enumerate(), move |mut it| async move {
-            let (i, w) = it.next()?;
-            if let Some(d) = w.delay.or(if i > 0 { default_gap } else { None }) {
-                tokio::time::sleep(d).await;
+            }],
+            Some(_) => Vec::new(),
+            None => ev.writes,
+        };
+        if writes.is_empty() {
+            if let Some(d) = ev.delay {
+                steps.push(HttpStep::Sleep(d));
             }
-            Some((Ok::<_, Infallible>(axum::body::Bytes::from(w.bytes)), it))
-        });
+        }
+        steps.extend(writes.into_iter().map(HttpStep::Write));
+        for action in ev.actions {
+            match action {
+                Directive::Ping => {} // no HTTP equivalent
+                Directive::Close { .. } => steps.push(HttpStep::End),
+                Directive::Cut => steps.push(HttpStep::Cut),
+                Directive::Hang => steps.push(HttpStep::Hang),
+            }
+        }
+    }
+
+    let stream = futures::stream::unfold(
+        (steps.into_iter(), 0usize),
+        move |(mut it, written)| async move {
+            loop {
+                match it.next()? {
+                    HttpStep::Write(w) => {
+                        if let Some(d) = w.delay.or(if written > 0 { default_gap } else { None }) {
+                            tokio::time::sleep(d).await;
+                        }
+                        return Some((
+                            Ok::<_, std::io::Error>(axum::body::Bytes::from(w.bytes)),
+                            (it, written + 1),
+                        ));
+                    }
+                    HttpStep::Sleep(d) => tokio::time::sleep(d).await,
+                    HttpStep::End => return None,
+                    HttpStep::Hang => std::future::pending::<()>().await,
+                    HttpStep::Cut => {
+                        // An error mid-body makes hyper abort the connection
+                        // without the final chunk: the client sees a cut.
+                        let cut = std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "scenario :vidai-cut",
+                        );
+                        return Some((Err(cut), (Vec::new().into_iter(), written)));
+                    }
+                }
+            }
+        },
+    );
     let mut resp = Response::new(axum::body::Body::from_stream(stream));
     let ct = if aws {
         "application/vnd.amazon.eventstream"

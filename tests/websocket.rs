@@ -22,6 +22,8 @@
 mod common;
 #[path = "websocket/concurrency.rs"]
 mod concurrency;
+#[path = "websocket/connection.rs"]
+mod connection;
 #[path = "websocket/handshake.rs"]
 mod handshake;
 #[path = "websocket/protocol.rs"]

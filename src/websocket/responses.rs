@@ -29,13 +29,15 @@ use serde_json::Value;
 use tokio::time::sleep;
 use uuid::Uuid;
 
-use super::protocol::{WsAction, WsContext, WsInbound, WsOutbound, WsProtocol};
+use super::protocol::{
+    ClosePlan, CloseSpec, WsAction, WsContext, WsInbound, WsOutbound, WsProtocol,
+};
 use crate::handlers::{
     apply_latency, apply_request_mapping, prepare_provider_stream, render_error_parts, render_path,
     render_provider_body, request_model, resolve_status_code, roll_chaos, AppState, BoundedIdSet,
     ChaosOutcome, RawTick, SharedResponseStore, StreamPlan,
 };
-use crate::scenario::ScenarioPlan;
+use crate::scenario::{Directive, ScenarioPlan};
 
 /// Maximum number of completed `response_id` values retained per WebSocket connection.
 pub(crate) const MAX_STORED_TURNS: usize = 64;
@@ -61,7 +63,9 @@ enum TurnItem {
     SetWriteChunkLimit(Option<usize>),
     /// Stop emitting frames without completing or closing the socket.
     Hang,
-    Close,
+    /// Send a ping frame and carry on.
+    Ping,
+    Close(Option<CloseSpec>),
     DropAbrupt,
 }
 
@@ -250,11 +254,12 @@ impl WsProtocol for OpenAiResponsesProtocol {
                             }
                             continue;
                         }
-                        Some(TurnItem::Close) => {
+                        Some(TurnItem::Ping) => return Some(WsOutbound::Ping),
+                        Some(TurnItem::Close(spec)) => {
                             self.turn_state = ActiveTurnState::Idle;
                             self.pending_creates.clear();
                             self.write_limit_active = false;
-                            return Some(WsOutbound::Close);
+                            return Some(WsOutbound::Close(spec));
                         }
                         Some(TurnItem::DropAbrupt) => {
                             self.turn_state = ActiveTurnState::Idle;
@@ -461,8 +466,9 @@ impl OpenAiResponsesProtocol {
         let turn_stream = if !generate {
             build_warmup_turn_stream(ctx, tera_ctx)
         } else {
-            build_generate_turn_stream(ctx, tera_ctx)
+            build_generate_turn_stream(ctx, tera_ctx, previous_response_id.as_deref())
         };
+        let turn_stream = apply_close_plan(turn_stream, ctx.close_plan.as_ref(), ws_turn);
 
         self.turn_state = ActiveTurnState::Streaming(Box::new(ActiveTurn {
             response_id: None,
@@ -656,7 +662,63 @@ fn build_warmup_turn_stream(ctx: &WsContext, mut tera_ctx: tera::Context) -> Tur
     )
 }
 
-fn build_generate_turn_stream(ctx: &WsContext, mut tera_ctx: tera::Context) -> TurnStream {
+/// `websocket.connection.close_after_turns`: close once turn N has finished,
+/// or (`next_turn`) during turn N+1, right after its first delta.
+fn apply_close_plan(stream: TurnStream, plan: Option<&ClosePlan>, ws_turn: usize) -> TurnStream {
+    let Some(plan) = plan else {
+        return stream;
+    };
+    let close = TurnItem::Close(Some(plan.close.clone()));
+    if !plan.during_next_turn && ws_turn == plan.after_turns {
+        return Box::pin(stream.chain(stream::once(async move { close })));
+    }
+    if plan.during_next_turn && ws_turn == plan.after_turns + 1 {
+        // Pass items through up to and including the first delta, then close.
+        let cut = stream::unfold((stream, Some(close)), |(mut inner, mut close)| async move {
+            let close_item = close.take()?;
+            match inner.next().await {
+                Some(TurnItem::Text(text)) if frame_is_delta(&text) => {
+                    Some((vec![TurnItem::Text(text), close_item], (inner, None)))
+                }
+                Some(item) => Some((vec![item], (inner, Some(close_item)))),
+                None => Some((vec![close_item], (inner, None))),
+            }
+        })
+        .flat_map(stream::iter);
+        return Box::pin(cut);
+    }
+    stream
+}
+
+fn frame_is_delta(frame: &str) -> bool {
+    serde_json::from_str::<BorrowedFrameHeader<'_>>(frame)
+        .ok()
+        .and_then(|hdr| hdr.event_type)
+        .is_some_and(|t| t.ends_with(".delta"))
+}
+
+/// A scenario event's `:vidai-ping` / `:vidai-close` / `:vidai-cut` /
+/// `:vidai-hang` directives, as turn items sent after its frames.
+fn directive_items(actions: &[Directive]) -> Vec<TurnItem> {
+    actions
+        .iter()
+        .map(|a| match a {
+            Directive::Ping => TurnItem::Ping,
+            Directive::Close { code, reason } => TurnItem::Close(Some(CloseSpec {
+                code: *code,
+                reason: reason.clone(),
+            })),
+            Directive::Cut => TurnItem::DropAbrupt,
+            Directive::Hang => TurnItem::Hang,
+        })
+        .collect()
+}
+
+fn build_generate_turn_stream(
+    ctx: &WsContext,
+    mut tera_ctx: tera::Context,
+    previous_response_id: Option<&str>,
+) -> TurnStream {
     let chaos = roll_chaos(&ctx.state.config, &ctx.upgrade_headers);
     let plan = if let Some(stream_config) = &ctx.provider.stream {
         prepare_provider_stream(
@@ -702,10 +764,13 @@ fn build_generate_turn_stream(ctx: &WsContext, mut tera_ctx: tera::Context) -> T
             if status.is_client_error() || status.is_server_error() {
                 single_frame_stream(state, headers, normalize_ws_error_frame(status, &body))
             } else {
-                let fresh_resp_id = format!("resp_{}", Uuid::new_v4());
+                let ids = PlaybackIds {
+                    fresh: Arc::from(format!("resp_{}", Uuid::new_v4())),
+                    previous: previous_response_id.map(Arc::from),
+                };
                 let items: Vec<TurnItem> = extract_sse_json_frames(&body)
                     .into_iter()
-                    .map(|f| TurnItem::Text(rewrite_recorded_response_id(f, &fresh_resp_id)))
+                    .map(|f| TurnItem::Text(rewrite_recorded_response_id(f, &ids)))
                     .collect();
                 Box::pin(
                     stream::once(async move {
@@ -721,18 +786,22 @@ fn build_generate_turn_stream(ctx: &WsContext, mut tera_ctx: tera::Context) -> T
             default_gap,
             ..
         }) => {
-            let fresh_resp_id: Arc<str> = Arc::from(format!("resp_{}", Uuid::new_v4()));
+            let ids = PlaybackIds {
+                fresh: Arc::from(format!("resp_{}", Uuid::new_v4())),
+                previous: previous_response_id.map(Arc::from),
+            };
             let ev_stream = stream::unfold(events.into_iter().enumerate(), move |mut iter| {
-                let fresh_resp_id = Arc::clone(&fresh_resp_id);
+                let ids = ids.clone();
                 async move {
                     let (idx, ev) = iter.next()?;
                     if let Some(delay) = ev.delay.or(if idx > 0 { default_gap } else { None }) {
                         sleep(delay).await;
                     }
-                    let items: Vec<TurnItem> = extract_sse_json_frames(&ev.text)
+                    let mut items: Vec<TurnItem> = extract_sse_json_frames(&ev.text)
                         .into_iter()
-                        .map(|f| TurnItem::Text(rewrite_recorded_response_id(f, &fresh_resp_id)))
+                        .map(|f| TurnItem::Text(rewrite_recorded_response_id(f, &ids)))
                         .collect();
+                    items.extend(directive_items(&ev.actions));
                     Some((stream::iter(items), iter))
                 }
             })
@@ -754,7 +823,7 @@ fn build_generate_turn_stream(ctx: &WsContext, mut tera_ctx: tera::Context) -> T
                 .into_raw_ticks(state_ticks)
                 .flat_map(move |tick| {
                     let items: Vec<TurnItem> = match tick {
-                        RawTick::Disconnect => vec![TurnItem::Close],
+                        RawTick::Disconnect => vec![TurnItem::Close(None)],
                         RawTick::Hang => vec![TurnItem::Hang],
                         RawTick::DropAbrupt => vec![TurnItem::DropAbrupt],
                         RawTick::Empty => Vec::new(),
@@ -799,11 +868,23 @@ fn build_generate_turn_stream(ctx: &WsContext, mut tera_ctx: tera::Context) -> T
     }
 }
 
+/// Ids applied to every event of one recorded-playback turn.
+#[derive(Clone)]
+struct PlaybackIds {
+    /// Fresh `resp_` id replacing the recorded one.
+    fresh: Arc<str>,
+    /// The request's `previous_response_id`, replacing the recorded one.
+    previous: Option<Arc<str>>,
+}
+
 /// Give recorded WebSocket scenario playback a fresh `resp_` ID applied consistently
-/// across all events in that turn while leaving `previous_response_id` and item IDs untouched.
-/// Returns `frame` unchanged without JSON parsing when `"resp_"` does not appear in it.
-fn rewrite_recorded_response_id(frame: String, fresh_resp_id: &str) -> String {
-    if !frame.contains("resp_") {
+/// across all events in that turn, and report this request's `previous_response_id`
+/// (or `null`) wherever the recording carries that field. Item IDs are untouched.
+/// Returns `frame` unchanged without JSON parsing when `"resp_"` and
+/// `previous_response_id` do not appear in it.
+fn rewrite_recorded_response_id(frame: String, ids: &PlaybackIds) -> String {
+    let fresh_resp_id: &str = &ids.fresh;
+    if !frame.contains("resp_") && !frame.contains("previous_response_id") {
         return frame;
     }
     let Ok(mut val) = serde_json::from_str::<Value>(&frame) else {
@@ -818,6 +899,16 @@ fn rewrite_recorded_response_id(frame: String, fresh_resp_id: &str) -> String {
             if id.starts_with("resp_") {
                 id.clear();
                 id.push_str(fresh_resp_id);
+                changed = true;
+            }
+        }
+        if let Some(prev) = resp_obj.get_mut("previous_response_id") {
+            let wanted = ids
+                .previous
+                .as_deref()
+                .map_or(Value::Null, |p| Value::String(p.to_string()));
+            if *prev != wanted {
+                *prev = wanted;
                 changed = true;
             }
         }
@@ -1032,6 +1123,7 @@ mod tests {
             registry: Arc::new(ProviderRegistry::new()),
             ws_shutdown: WsShutdown::new(),
             shared_responses: Default::default(),
+            recorder: Default::default(),
         });
         WsContext {
             state,
@@ -1040,6 +1132,8 @@ mod tests {
             header_map: HashMap::new(),
             query_params: HashMap::new(),
             path_segments: vec!["v1".to_string(), "responses".to_string()],
+            ws_origin: None,
+            close_plan: None,
         }
     }
 
@@ -1334,6 +1428,7 @@ data: [DONE]
             registry: Arc::new(bundled),
             ws_shutdown: WsShutdown::new(),
             shared_responses: Default::default(),
+            recorder: Default::default(),
         });
 
         let mut proto = OpenAiResponsesProtocol::default();
@@ -1388,19 +1483,35 @@ data: [DONE]
             .is_some_and(|t| t.contains("response.completed")));
     }
 
+    fn ids(previous: Option<&str>) -> PlaybackIds {
+        PlaybackIds {
+            fresh: Arc::from("resp_fresh_9"),
+            previous: previous.map(Arc::from),
+        }
+    }
+
     #[test]
-    fn rewrite_recorded_response_id_updates_events_and_preserves_parent() {
+    fn rewrite_recorded_response_id_updates_events_and_reports_request_parent() {
+        let recorded_created = r#"{"type":"response.created","response":{"id":"resp_recorded_1","previous_response_id":"resp_parent_0"}}"#;
         let created = rewrite_recorded_response_id(
-            r#"{"type":"response.created","response":{"id":"resp_recorded_1","previous_response_id":"resp_parent_0"}}"#.to_string(),
-            "resp_fresh_9",
+            recorded_created.to_string(),
+            &ids(Some("resp_live_parent")),
         );
         let c_val: Value = serde_json::from_str(&created).unwrap();
         assert_eq!(c_val["response"]["id"], "resp_fresh_9");
-        assert_eq!(c_val["response"]["previous_response_id"], "resp_parent_0");
+        assert_eq!(
+            c_val["response"]["previous_response_id"],
+            "resp_live_parent"
+        );
+
+        // An unchained turn reports null, not the recording's parent.
+        let unchained = rewrite_recorded_response_id(recorded_created.to_string(), &ids(None));
+        let u_val: Value = serde_json::from_str(&unchained).unwrap();
+        assert!(u_val["response"]["previous_response_id"].is_null());
 
         let delta = rewrite_recorded_response_id(
             r#"{"type":"response.output_text.delta","item_id":"msg_rec_1","response_id":"resp_recorded_1","delta":"hi"}"#.to_string(),
-            "resp_fresh_9",
+            &ids(None),
         );
         let d_val: Value = serde_json::from_str(&delta).unwrap();
         assert_eq!(d_val["item_id"], "msg_rec_1");
@@ -1408,16 +1519,20 @@ data: [DONE]
 
         let plain_delta = r#"{"type":"response.output_text.delta","delta":"hello"}"#;
         assert_eq!(
-            rewrite_recorded_response_id(plain_delta.to_string(), "resp_fresh_9"),
+            rewrite_recorded_response_id(plain_delta.to_string(), &ids(Some("resp_x"))),
             plain_delta
         );
 
         let completed = rewrite_recorded_response_id(
             r#"{"type":"response.completed","response":{"id":"resp_recorded_1","status":"completed"}}"#.to_string(),
-            "resp_fresh_9",
+            &ids(None),
         );
         let f_val: Value = serde_json::from_str(&completed).unwrap();
         assert_eq!(f_val["response"]["id"], "resp_fresh_9");
+        assert!(
+            f_val["response"].get("previous_response_id").is_none(),
+            "a field the recording lacks is not added"
+        );
     }
 
     #[tokio::test]

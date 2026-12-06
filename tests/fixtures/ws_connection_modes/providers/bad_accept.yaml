@@ -1,0 +1,22 @@
+name: "conn-bad-accept"
+matcher: "^/badaccept/v1/responses"
+response_template: "openai/responses.json.j2"
+error_template: "openai/error.json.j2"
+request_mapping:
+  model: "{{ json.model | default(value='gpt-4o-mini') }}"
+websocket:
+  enabled: true
+  matcher: "^/badaccept/v1/responses$"
+  protocol: "openai-responses"
+  connection:
+    bad_accept: "true"
+stream:
+  enabled: true
+  frame_format: raw
+  lifecycle:
+    on_start:
+      template_path: "openai/responses_stream/start.j2"
+    on_chunk:
+      template_path: "openai/responses_stream/delta.j2"
+    on_stop:
+      template_path: "openai/responses_stream/stop.j2"

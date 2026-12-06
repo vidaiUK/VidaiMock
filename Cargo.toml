@@ -1,6 +1,6 @@
 [package]
 name = "vidaimock"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.70"
 description = "Batteries-included mock server for LLM APIs and agents — OpenAI, Anthropic, Gemini, Bedrock and more. Run agentic workflows with zero provider tokens."
@@ -42,6 +42,7 @@ clap = { version = "4.5.53", features = ["derive"] }
 config = "0.15.19"
 hyper = { version = "1.8", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 mimalloc = "0.1.48"
 num_cpus = "1.17.0"
 rand = "0.9.2"
