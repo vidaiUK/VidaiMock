@@ -5,7 +5,7 @@
 
 [Home Page](https://vidaicontrol.com/developers/mock/) | [Documentation](https://docs.vidaicontrol.com)
 
-**Batteries-included mock server for LLM APIs and agents** — works instantly with OpenAI, Anthropic, Gemini, Bedrock, and more. Run ADK / LangGraph / LangChain agentic workflows against it without a single live-provider token. Zero config required.
+**Batteries-included mock server for LLM APIs and agents** — works instantly with OpenAI, Anthropic, Gemini, Bedrock, and more, over HTTP, streaming SSE, and the OpenAI Responses API's WebSocket mode. Run ADK / LangGraph / LangChain agentic workflows, or Codex-style WebSocket clients, against it without a single live-provider token. Zero config required.
 
 Run it however suits you: **Docker** for the fastest start, a **standalone binary** with no runtime to install, **from source** when you want custom providers compiled in, or as a **Rust library** embedded directly in your integration tests.
 
@@ -90,6 +90,8 @@ Plus: Tool calling (OpenAI `tool_calls` + Anthropic `tool_use` + Gemini `functio
 - **🎯 Per-Request Overrides**: `X-Mock-Status` header, `?chaos_status=500` URL query, and `X-Vidai-Chaos-*` headers all return real provider error envelopes — test error paths on real provider routes without path rewriting
 - **✅ Request Validation**: Known-required fields are enforced per provider (e.g. Anthropic `/v1/messages` without `max_tokens` → HTTP 400 with correct `invalid_request_error` envelope and a per-field message like `max_tokens: Field required`)
 - **🔬 SDK-Level Wire Accuracy**: Streams survive strict SDK parsers end-to-end — `openai-python`, `anthropic`, `google-genai` all iterate the mock without hand-crafted compat shims. Text streaming, tool-call streaming, and agentic-loop streaming all emit single-line SSE JSON with correct typed events. Regression-tested byte-level against captured real-provider wire format.
+- **🔌 Responses API over WebSocket** (new in 0.5): `ws://.../v1/responses` as used by Codex and Copilot — chained turns with `previous_response_id`, `generate: false` warm-ups, `response.cancel`, ten test scenarios picked by model name, and scripted socket failures (refused upgrade, bad accept, close after N turns, ping/close/cut/hang). See [WebSocket Scenarios](#websocket-scenarios--handshake-failures-v1responses) and the [WebSocket guide](mkdocs/docs/websocket.md).
+- **👀 See What Arrived** (new in 0.5): `--seen` lists every request and WebSocket message the mock received at `GET /seen` (loopback only, credentials redacted); the Rust library has `record_requests(true)` and `server.requests()`. See [Seeing what the mock received](#-seeing-what-the-mock-received---seen).
 - **📝 Customizable**: YAML configs + Tera templates for any API
 
 ## 🛡️ Built for the Vidai AI Control Plane

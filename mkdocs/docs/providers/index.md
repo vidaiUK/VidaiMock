@@ -11,7 +11,7 @@ Every response is rendered from a bundled Tera template that you can override
 | Provider | Endpoint | Streaming |
 |---|---|---|
 | **OpenAI Chat** | `POST /v1/chat/completions` | ✅ |
-| **OpenAI Responses** | `POST /v1/responses` | ✅ (typed SSE events) |
+| **OpenAI Responses** | `POST /v1/responses`, WebSocket `GET /v1/responses` | ✅ (typed SSE events; [WebSocket mode](../websocket.md)) |
 | **OpenAI Embeddings** | `POST /v1/embeddings` | — |
 | **OpenAI Images** | `POST /v1/images/generations` | — |
 | **OpenAI Moderations** | `POST /v1/moderations` | — |

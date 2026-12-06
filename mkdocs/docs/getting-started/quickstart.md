@@ -55,6 +55,21 @@ curl -N http://localhost:8100/v1/responses \
   -d '{"model": "gpt-4o-mini", "input": "Say hello", "stream": true}'
 ```
 
+## Responses API over WebSocket
+
+```bash
+# One turn per JSON text frame; each event comes back as its own frame.
+printf '%s\n' '{"type":"response.create","model":"gpt-4o","input":"Say hello"}' \
+  | websocat ws://localhost:8100/v1/responses
+
+# model "fail", "slow", "hang", "drop", ... picks a test scenario.
+printf '%s\n' '{"type":"response.create","model":"fail","input":"hi"}' \
+  | websocat ws://localhost:8100/v1/responses
+```
+
+See [WebSocket Mode](../websocket.md) for chaining, warm-ups, cancel and
+socket failures.
+
 ## Streaming with usage
 
 ```bash

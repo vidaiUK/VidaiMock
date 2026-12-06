@@ -116,3 +116,14 @@ the stream mid-flight. A chaos-triggered error on a *streaming* request
 returns a non-streaming HTTP error with a JSON body — matching real
 providers, which respond with an HTTP 5xx + JSON rather than an SSE error
 when the upstream fails.
+
+## WebSocket failures
+
+WebSocket connections take the same `X-Mock-Status` and `?chaos_status=`
+overrides at the handshake. On top of that, a provider's
+`websocket.connection` block can refuse the upgrade, answer with a bad
+`Sec-WebSocket-Accept`, or close the socket after N turns. Scenario files can
+script `:vidai-ping`, `:vidai-close`, `:vidai-cut` and `:vidai-hang`, and the
+bundled `fail`, `error`, `hang`, `drop`, `fragmented` and `split` scenarios
+cover common turn failures. See
+[WebSocket Mode](websocket.md#handshake-and-connection-failures).

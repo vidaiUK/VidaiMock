@@ -69,12 +69,15 @@ static download.
 | Tool calling | Static canned response | Auto-detects tools, echoes caller's tool name |
 | Agentic loops | Infinite-loops or breaks tool tests | Terminates correctly like a real provider |
 | Error testing | Hard-coded status | Provider-shaped error envelopes, four injection modes |
+| WebSockets | Not supported | Responses API over WebSocket: chained turns, warm-ups, cancel, and scripted socket failures |
+| Verifying calls | Not supported | Opt-in record of what arrived (`GET /seen`, `server.requests()`) |
 | Extensibility | Webhooks / static JSON | Dynamic Tera templates, override anything |
 | Runtime | Node/JVM overhead | Microsecond-native Rust, 50,000+ RPS |
 
 ## What's covered
 
-- **OpenAI** — chat completions, Responses API (typed SSE), embeddings,
+- **OpenAI** — chat completions, Responses API (typed SSE, and
+  [WebSocket mode](websocket.md) as used by Codex and Copilot), embeddings,
   images, moderations
 - **Anthropic** — `/v1/messages` with full 7-event streaming lifecycle and
   `tool_use`
