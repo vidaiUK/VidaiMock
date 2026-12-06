@@ -96,7 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port = config.port;
 
     let result = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers as usize)
+        .worker_threads(workers)
         .enable_all()
         .build()?
         .block_on(start_server(config, handle, registry));

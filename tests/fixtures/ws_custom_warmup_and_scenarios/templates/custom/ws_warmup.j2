@@ -1,0 +1,13 @@
+{% import "usage/macros.j2" as u -%}
+{%- set chars = json.input | default(value=[]) | json_encode() | length -%}
+{%- if json.instructions %}{% set n = json.instructions | json_encode() | length %}{% set chars = chars + n %}{% endif -%}
+{%- set est = (chars / 4) | round(method="ceil") | int -%}
+{%- if est < 1 %}{% set est = 1 %}{% endif -%}
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":"{{ model }}","output":[],"usage":null}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"in_progress","model":"{{ model }}","output":[],"usage":null}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_{{ uuid }}","object":"response","created_at":{{ timestamp() }},"status":"completed","model":"{{ model }}","output":[],"usage":{{ u::responses(o=usage_override, input=est, output=0) }}}}

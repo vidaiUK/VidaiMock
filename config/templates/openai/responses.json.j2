@@ -43,7 +43,18 @@
 {% if json.tools is defined and json.tools | length > 0 and not has_tool_result %}
   {% set has_tools = true %}
 {% endif %}
+{% set tool_name = "mock_function" %}
+{% if json.tools is defined and json.tools | length > 0 %}
+  {% if json.tools.0.name %}
+    {% set tool_name = json.tools.0.name %}
+  {% elif json.tools.0.function and json.tools.0.function.name %}
+    {% set tool_name = json.tools.0.function.name %}
+  {% endif %}
+{% endif %}
 
+{%- set resp_model = model | default(value=json.model | default(value='gpt-4o-mini')) -%}
+{%- set default_input = 18 -%}
+{%- if input_tokens is defined and input_tokens != "" %}{% set default_input = input_tokens | int %}{% endif -%}
 {
   "id": "resp_{{ uuid() }}",
   "object": "response",
@@ -56,7 +67,7 @@
   "incomplete_details": null,
   "instructions": {{ json.instructions | default(value="null") | json_encode() }},
   "max_output_tokens": {{ json.max_output_tokens | default(value=50) }},
-  "model": "{{ json.model | default(value='gpt-4o-mini') }}",
+  "model": {{ resp_model | json_encode() }},
   "output": [
 {% if is_reasoning %}
     {
@@ -70,7 +81,7 @@
       "id": "fc_{{ uuid() }}",
       "type": "function_call",
       "call_id": "call_mock_{{ random_int(min=1000, max=9999) }}",
-      "name": "{{ json.tools.0.name | default(value='mock_function') }}",
+      "name": "{{ tool_name }}",
       "arguments": "{\"city\":\"Paris\"}",
       "status": "completed"
     }
@@ -94,7 +105,7 @@
 {% endif %}
   ],
   "parallel_tool_calls": true,
-  "previous_response_id": null,
+  "previous_response_id": {% if json.previous_response_id %}{{ json.previous_response_id | json_encode() }}{% else %}null{% endif %},
   "reasoning": {"effort": "medium", "summary": null},
   "service_tier": "default",
   "store": true,
@@ -104,7 +115,7 @@
   "tools": [],
   "top_p": 1.0,
   "truncation": "disabled",
-  "usage": {% if is_reasoning %}{{ u::responses(o=usage_override, input=18, output=153, reasoning=128) }}{% else %}{{ u::responses(o=usage_override, input=18, output=25) }}{% endif %},
+  "usage": {% if is_reasoning %}{{ u::responses(o=usage_override, input=default_input, output=153, reasoning=128) }}{% else %}{{ u::responses(o=usage_override, input=default_input, output=25) }}{% endif %},
   "user": null,
   "metadata": {}
 }

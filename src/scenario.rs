@@ -36,8 +36,8 @@ use axum::response::Response;
 use std::convert::Infallible;
 use std::time::Duration;
 
-use crate::handlers::{apply_response_headers, render_path, AppState};
-use crate::provider::{ProviderConfig, ProviderRegistry};
+use crate::handlers::{apply_response_headers, render_inline, render_path, AppState};
+use crate::provider::{ProviderConfig, ProviderRegistry, ScenarioDefinition};
 
 pub(crate) const HEADER: &str = "x-vidai-scenario";
 
@@ -46,24 +46,170 @@ const STREAM_EXT: &[&str] = &["sse", "sse.j2"];
 const BODY_EXT: &[&str] = &["body", "body.j2", "json", "json.j2"];
 const STATUS_EXT: &[&str] = &["status", "status.j2"];
 
-/// The scenario id this request asks for, if the provider uses scenarios.
-pub(crate) fn requested_id(
+/// Matched scenario target for the current request.
+pub(crate) enum ScenarioMatch {
+    File(String),
+    Definition(String, Box<ScenarioDefinition>),
+}
+
+/// Resolve the scenario match for this request, if any.
+///
+/// Precedence for non-empty ids (from `X-Vidai-Scenario` header, else `scenarios.key`):
+/// 1. File-based script under `scenarios/<dir>/<id>.*` (lets disk `--config-dir` scripts override YAML presets).
+/// 2. Declarative YAML `scenarios.definitions.<id>`.
+/// 3. If `fallback_to_provider` is true and the id came from `scenarios.key`, return `None` so normal
+///    provider rendering runs. Otherwise return `Some(ScenarioMatch::File(id))` so missing scenarios
+///    fail loudly as before.
+pub(crate) fn resolve_match(
     provider: &ProviderConfig,
     registry: &ProviderRegistry,
     headers: &HeaderMap,
     ctx: &tera::Context,
-) -> Option<String> {
+) -> Option<ScenarioMatch> {
     let cfg = provider.scenarios.as_ref()?;
-    if let Some(id) = headers.get(HEADER).and_then(|v| v.to_str().ok()) {
-        let id = id.trim();
-        if !id.is_empty() {
-            return Some(id.to_string());
+    let (id, from_header) = if let Some(id) = headers.get(HEADER).and_then(|v| v.to_str().ok()) {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            (trimmed.to_string(), true)
+        } else {
+            (String::new(), false)
+        }
+    } else {
+        (String::new(), false)
+    };
+
+    let id = if !id.is_empty() {
+        id
+    } else {
+        let key = cfg.key.as_deref()?;
+        let rendered = render_inline(registry, key, ctx);
+        let trimmed = rendered.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        trimmed.to_string()
+    };
+
+    if find(registry, &cfg.dir, &id, STREAM_EXT).is_some()
+        || find(registry, &cfg.dir, &id, BODY_EXT).is_some()
+    {
+        return Some(ScenarioMatch::File(id));
+    }
+
+    if let Some(def) = cfg.definitions.get(&id) {
+        return Some(ScenarioMatch::Definition(id, Box::new(def.clone())));
+    }
+
+    if !from_header && cfg.fallback_to_provider {
+        None
+    } else {
+        Some(ScenarioMatch::File(id))
+    }
+}
+
+/// Render metadata and failure/error context fields from a declarative [`ScenarioDefinition`].
+pub(crate) fn apply_definition_overrides(
+    id: &str,
+    def: &ScenarioDefinition,
+    registry: &ProviderRegistry,
+    ctx: &mut tera::Context,
+) {
+    ctx.insert("scenario", id);
+    if let Some(model_tmpl) = &def.response_model {
+        let rendered = render_inline(registry, model_tmpl, ctx);
+        let trimmed = rendered.trim();
+        if !trimmed.is_empty() {
+            ctx.insert("model", trimmed);
         }
     }
-    let key = cfg.key.as_deref()?;
-    let id = crate::handlers::render_inline(registry, key, ctx);
-    let id = id.trim();
-    (!id.is_empty()).then(|| id.to_string())
+    if let Some(in_tmpl) = &def.input_tokens {
+        let rendered = render_inline(registry, in_tmpl, ctx);
+        let trimmed = rendered.trim();
+        if !trimmed.is_empty() {
+            ctx.insert("input_tokens", trimmed);
+        }
+    }
+    if let Some(out_tmpl) = &def.output_tokens {
+        let rendered = render_inline(registry, out_tmpl, ctx);
+        if let Ok(n) = rendered.trim().parse::<u64>() {
+            ctx.insert("output_tokens", &n);
+            let mut usage = ctx
+                .get("usage_override")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            usage.insert("output".to_string(), serde_json::Value::from(n));
+            ctx.insert("usage_override", &usage);
+        }
+    }
+    if def.outcome.as_deref() == Some("failed") {
+        ctx.insert("stream_outcome", "failed");
+        let code = def
+            .error
+            .as_ref()
+            .and_then(|e| e.code.as_deref())
+            .map(|c| render_inline(registry, c, ctx))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "server_error".to_string());
+        let message = def
+            .error
+            .as_ref()
+            .and_then(|e| e.message.as_deref())
+            .map(|m| render_inline(registry, m, ctx))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Simulated mock stream failure.".to_string());
+        ctx.insert(
+            "stream_error",
+            &serde_json::json!({
+                "code": code.trim(),
+                "message": message.trim(),
+            }),
+        );
+    }
+}
+
+/// Build `(status, json_body)` for a scenario with `outcome: "error"`.
+pub(crate) fn render_definition_error(
+    def: &ScenarioDefinition,
+    registry: &ProviderRegistry,
+    ctx: &tera::Context,
+) -> (StatusCode, String) {
+    let err_cfg = def.error.as_ref();
+    let raw_status = err_cfg.and_then(|e| e.status).unwrap_or(500);
+    let status = StatusCode::from_u16(raw_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let err_type = err_cfg
+        .and_then(|e| e.error_type.as_deref())
+        .map(|s| render_inline(registry, s, ctx))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                "rate_limit_exceeded".to_string()
+            } else if status.is_server_error() {
+                "server_error".to_string()
+            } else {
+                "invalid_request_error".to_string()
+            }
+        });
+    let code = err_cfg
+        .and_then(|e| e.code.as_deref())
+        .map(|s| render_inline(registry, s, ctx))
+        .filter(|s| !s.trim().is_empty());
+    let message = err_cfg
+        .and_then(|e| e.message.as_deref())
+        .map(|s| render_inline(registry, s, ctx))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("Mock error response (HTTP {}).", status.as_u16()));
+    let param = err_cfg.and_then(|e| e.param.as_deref());
+
+    let body = serde_json::json!({
+        "error": {
+            "message": message.trim(),
+            "type": err_type.trim(),
+            "param": param,
+            "code": code.as_deref().map(str::trim),
+        }
+    });
+    (status, body.to_string())
 }
 
 fn find(registry: &ProviderRegistry, dir: &str, id: &str, exts: &[&str]) -> Option<String> {
@@ -72,15 +218,43 @@ fn find(registry: &ProviderRegistry, dir: &str, id: &str, exts: &[&str]) -> Opti
         .find(|name| registry.tera.templates.contains_key(name))
 }
 
-/// Answer the request from scenario `id`.
-pub(crate) async fn respond(
+/// One blank-line-separated scenario stream event with its parsed directives.
+#[derive(Debug, Clone)]
+pub(crate) struct ScenarioEvent {
+    pub delay: Option<Duration>,
+    /// Raw event lines with `:vidai-delay` / `:vidai-split` stripped, used by
+    /// non-SSE transports (such as WebSocket) to extract JSON payloads.
+    pub text: String,
+    /// Pre-split SSE wire writes honoring `:vidai-split`.
+    pub writes: Vec<Write>,
+}
+
+/// Transport-neutral result of resolving and rendering a scenario.
+pub(crate) enum ScenarioPlan {
+    Body {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: String,
+    },
+    Stream {
+        status: StatusCode,
+        headers: HeaderMap,
+        events: Vec<ScenarioEvent>,
+        default_gap: Option<Duration>,
+        aws: bool,
+        aws_payload: Option<String>,
+    },
+}
+
+/// Resolve and render scenario `id` into a transport-neutral [`ScenarioPlan`].
+pub(crate) fn prepare(
     state: &AppState,
     provider: &ProviderConfig,
     ctx: &mut tera::Context,
     id: &str,
     streaming: bool,
     headers: &HeaderMap,
-) -> Response {
+) -> ScenarioPlan {
     let registry = &state.registry;
     let dir = provider
         .scenarios
@@ -99,7 +273,11 @@ pub(crate) async fn respond(
         tracing::warn!("{msg}");
         let body =
             serde_json::json!({"error": {"message": msg, "type": "vidaimock_scenario_not_found"}});
-        return json_response(StatusCode::INTERNAL_SERVER_ERROR, body.to_string());
+        return ScenarioPlan::Body {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            headers: HeaderMap::new(),
+            body: body.to_string(),
+        };
     }
 
     let status = find(registry, dir, id, STATUS_EXT)
@@ -110,19 +288,81 @@ pub(crate) async fn respond(
     ctx.insert("status_code", &status.as_u16());
     ctx.insert("scenario", id);
 
+    let mut resp_headers = HeaderMap::new();
+    apply_response_headers(&mut resp_headers, provider, registry, ctx);
+
     let is_error = status.is_client_error() || status.is_server_error();
-    let mut resp = match (streaming && !is_error, &stream_tpl, &body_tpl) {
+    match (streaming && !is_error, &stream_tpl, &body_tpl) {
         (true, Some(tpl), _) => {
-            stream_response(state, provider, render_path(registry, tpl, ctx), headers)
+            let script = render_path(registry, tpl, ctx);
+            let trickle = headers
+                .get("x-vidai-chaos-trickle")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(state.config.chaos.trickle_ms);
+            ScenarioPlan::Stream {
+                status,
+                headers: resp_headers,
+                events: parse_events(&script),
+                default_gap: (trickle > 0).then(|| Duration::from_millis(trickle)),
+                aws: provider.stream.as_ref().and_then(|s| s.encoding.as_deref())
+                    == Some("aws-event-stream"),
+                aws_payload: provider.stream.as_ref().and_then(|s| s.aws_payload.clone()),
+            }
         }
-        (_, _, Some(tpl)) => json_response(status, render_path(registry, tpl, ctx)),
+        (_, _, Some(tpl)) => ScenarioPlan::Body {
+            status,
+            headers: resp_headers,
+            body: render_path(registry, tpl, ctx),
+        },
         // Error status with only a stream file: send it as a plain body.
-        (_, Some(tpl), None) => json_response(status, render_path(registry, tpl, ctx)),
+        (_, Some(tpl), None) => ScenarioPlan::Body {
+            status,
+            headers: resp_headers,
+            body: render_path(registry, tpl, ctx),
+        },
         (_, None, None) => unreachable!(),
-    };
-    *resp.status_mut() = status;
-    apply_response_headers(resp.headers_mut(), provider, registry, ctx);
-    resp
+    }
+}
+
+/// Answer the HTTP request from scenario `id`.
+pub(crate) async fn respond(
+    state: &AppState,
+    provider: &ProviderConfig,
+    ctx: &mut tera::Context,
+    id: &str,
+    streaming: bool,
+    headers: &HeaderMap,
+) -> Response {
+    into_http_response(prepare(state, provider, ctx, id, streaming, headers))
+}
+
+pub(crate) fn into_http_response(plan: ScenarioPlan) -> Response {
+    match plan {
+        ScenarioPlan::Body {
+            status,
+            headers,
+            body,
+        } => {
+            let mut resp = json_response(status, body);
+            *resp.status_mut() = status;
+            resp.headers_mut().extend(headers);
+            resp
+        }
+        ScenarioPlan::Stream {
+            status,
+            headers,
+            events,
+            default_gap,
+            aws,
+            aws_payload,
+        } => {
+            let mut resp = http_stream_response(events, default_gap, aws, aws_payload.as_deref());
+            *resp.status_mut() = status;
+            resp.headers_mut().extend(headers);
+            resp
+        }
+    }
 }
 
 fn json_response(status: StatusCode, body: String) -> Response {
@@ -136,10 +376,34 @@ fn json_response(status: StatusCode, body: String) -> Response {
 }
 
 /// One network write: bytes to send, after waiting `delay`.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub(crate) struct Write {
     pub delay: Option<Duration>,
     pub bytes: Vec<u8>,
+}
+
+/// Parse a rendered SSE scenario script into structured events (for WebSocket/SSE).
+pub(crate) fn parse_events(script: &str) -> Vec<ScenarioEvent> {
+    split_events(script)
+        .into_iter()
+        .map(|event| {
+            let writes = sse_writes(&event);
+            let delay = writes.first().and_then(|w| w.delay);
+            let text = event
+                .lines()
+                .map(str::trim)
+                .filter(|line| {
+                    !line.is_empty() && !line.starts_with(":vidai-delay") && *line != ":vidai-split"
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            ScenarioEvent {
+                delay,
+                text,
+                writes,
+            }
+        })
+        .collect()
 }
 
 /// Split a rendered SSE script into writes: one per event, plus extra breaks
@@ -195,42 +459,26 @@ fn split_events(script: &str) -> Vec<String> {
     events
 }
 
-fn stream_response(
-    state: &AppState,
-    provider: &ProviderConfig,
-    script: String,
-    headers: &HeaderMap,
+fn http_stream_response(
+    events: Vec<ScenarioEvent>,
+    default_gap: Option<Duration>,
+    aws: bool,
+    aws_payload: Option<&str>,
 ) -> Response {
-    let aws =
-        provider.stream.as_ref().and_then(|s| s.encoding.as_deref()) == Some("aws-event-stream");
     let writes: Vec<Write> = if aws {
-        let mode = crate::aws_event_stream::AwsPayload::from_config(
-            provider
-                .stream
-                .as_ref()
-                .and_then(|s| s.aws_payload.as_deref()),
-        );
-        split_events(&script)
+        let mode = crate::aws_event_stream::AwsPayload::from_config(aws_payload);
+        events
             .into_iter()
-            .map(|event| Write {
-                delay: sse_writes(&event).first().and_then(|w| w.delay),
+            .map(|ev| Write {
+                delay: ev.delay,
                 bytes: crate::aws_event_stream::AwsEventStreamEncoder::encode_template_output(
-                    &event, mode,
+                    &ev.text, mode,
                 ),
             })
             .collect()
     } else {
-        sse_writes(&script)
+        events.into_iter().flat_map(|ev| ev.writes).collect()
     };
-
-    // Gap between writes when the script sets none: X-Vidai-Chaos-Trickle,
-    // else the configured trickle, else none.
-    let trickle = headers
-        .get("x-vidai-chaos-trickle")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(state.config.chaos.trickle_ms);
-    let default_gap = (trickle > 0).then(|| Duration::from_millis(trickle));
 
     let stream =
         futures::stream::unfold(writes.into_iter().enumerate(), move |mut it| async move {

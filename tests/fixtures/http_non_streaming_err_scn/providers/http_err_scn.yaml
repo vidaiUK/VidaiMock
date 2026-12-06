@@ -1,0 +1,18 @@
+name: "http-err-scn"
+matcher: "^/v1/err-scn$"
+response_template: "openai/chat.json.j2"
+error_template: "openai/error.json.j2"
+response_headers:
+  retry-after: "{% if status_code == 429 or status_code == 503 %}2{% endif %}"
+scenarios:
+  dir: "err_scn"
+  key: "{{ json.model | default(value='') }}"
+  fallback_to_provider: true
+  definitions:
+    ratelimit:
+      outcome: "error"
+      error:
+        status: 429
+        type: "rate_limit_exceeded"
+        code: "rate_limit_exceeded"
+        message: "Rate limited non-streaming"

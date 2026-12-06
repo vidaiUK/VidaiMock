@@ -1,0 +1,11 @@
+{#- OpenAI Responses WebSocket mid-stream cancellation terminal event.
+    Rendered via `websocket.cancel_template` when `response.cancel` aborts an
+    active turn so clients awaiting a terminal frame unblock cleanly. -#}
+{%- import "usage/macros.j2" as u -%}
+{%- set resp_model = model | default(value='gpt-4o-mini') -%}
+{%- set resp_id = response_id | default(value='resp_' ~ uuid) -%}
+{%- set default_input = 18 -%}
+{%- if input_tokens is defined and input_tokens != "" %}{% set default_input = input_tokens | int %}{% endif -%}
+{%- set default_output = emitted_deltas | default(value=0) | int -%}
+event: response.incomplete
+data: {"type":"response.incomplete","sequence_number":0,"response":{"id":{{ resp_id | json_encode() }},"object":"response","created_at":{{ timestamp() }},"status":"cancelled","incomplete_details":{"reason":"client_cancel"},"model":{{ resp_model | json_encode() }},"previous_response_id":{% if previous_response_id %}{{ previous_response_id | json_encode() }}{% else %}null{% endif %},"output":[],"usage":{{ u::responses(o=usage_override, input=default_input, output=default_output) }}}}

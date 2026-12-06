@@ -1,0 +1,2 @@
+event: response.completed
+data: {"type":"response.completed","sequence_number":0,"response":{"id":"resp_{{ uuid }}","object":"response","status":"completed","model":"{{ model }}","instructions":{% if json.instructions %}{{ json.instructions | json_encode() }}{% else %}null{% endif %},"output":[{"id":"msg_{{ uuid }}","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"inspected"}]}]}}
