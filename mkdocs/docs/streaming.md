@@ -142,12 +142,29 @@ names it, so a mis-wired test fails loudly. Files (all Tera templates):
 | `<id>.status` | optional status code (default 200) |
 
 Each blank-line-separated event is its own network write, so clients see real
-event boundaries. Two SSE comment lines, removed before sending, script the
-timing:
+event boundaries. SSE comment lines, removed before sending, script the timing
+and connection faults:
 
 ```text
-:vidai-delay 250      wait 250 ms before sending this event
-:vidai-split          end the current write here, mid-event
+:vidai-delay 250             wait 250 ms before sending this event
+:vidai-split                 end the current write here, mid-event
+:vidai-ping                  WebSocket: send a ping frame (HTTP: ignored)
+:vidai-close 4001 too busy   WebSocket: close with this code and reason (default 1000)
+                             HTTP: end the stream here
+:vidai-cut                   drop the connection without a close frame or final chunk
+:vidai-hang                  stop sending but keep the connection open
+```
+
+Ping, close, cut and hang act after the event they appear in has been sent. To
+place one between events, put it in its own block; a `:vidai-delay` in that
+block waits before acting:
+
+```text
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"Hel"}
+
+:vidai-delay 200
+:vidai-cut
 ```
 
 `X-Vidai-Chaos-Trickle` (or `chaos.trickle_ms`) sets the gap between events

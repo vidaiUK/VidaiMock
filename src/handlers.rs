@@ -131,6 +131,8 @@ pub struct AppState {
     pub registry: Arc<crate::provider::ProviderRegistry>,
     pub ws_shutdown: crate::websocket::WsShutdown,
     pub shared_responses: SharedResponseStore,
+    /// Opt-in record of received requests and WebSocket messages (`GET /seen`).
+    pub(crate) recorder: crate::recorder::Recorder,
 }
 
 /// Apply configured latency delay for realistic simulation mode

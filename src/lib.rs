@@ -60,12 +60,15 @@ use tokio::task::JoinHandle;
 
 mod aws_event_stream;
 mod handlers;
+mod recorder;
 mod replacer;
 mod scenario;
 mod websocket;
 
 // Reachable from the binary via `internal`, hidden from docs and excluded
 // from the public API contract. See the `internal` module below.
+pub use recorder::{RecordedRequest, RequestKind};
+
 #[doc(hidden)]
 pub mod config;
 #[doc(hidden)]
@@ -148,6 +151,8 @@ pub struct MockServerBuilder {
     latency_ms: Option<u64>,
     mode: Option<String>,
     max_body_mb: Option<u64>,
+    record_requests: bool,
+    seen_endpoint: bool,
 }
 
 impl MockServerBuilder {
@@ -159,6 +164,8 @@ impl MockServerBuilder {
             latency_ms: None,
             mode: None,
             max_body_mb: None,
+            record_requests: false,
+            seen_endpoint: false,
         }
     }
 
@@ -225,6 +232,48 @@ impl MockServerBuilder {
         self
     }
 
+    /// Record every request (and every WebSocket message) the server receives,
+    /// for [`MockServer::requests`]. Off by default.
+    ///
+    /// Use it to check what a system under test actually sent upstream —
+    /// model routing, injected headers, fallback order — which a response
+    /// assertion cannot show:
+    ///
+    /// ```no_run
+    /// # use vidaimock::MockServer;
+    /// # async fn f() -> Result<(), Box<dyn std::error::Error>> {
+    /// let server = MockServer::builder().record_requests(true).start().await?;
+    /// // ... exercise the system under test ...
+    /// let requests = server.requests();
+    /// assert_eq!(requests[0].path, "/v1/chat/completions");
+    /// assert_eq!(requests[0].json["model"], "gpt-4o");
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// The record holds the latest 1,000 entries and the first 1 MiB of each
+    /// body (longer ones are marked [`truncated`](RecordedRequest::truncated)).
+    /// Credential headers (`authorization`, `x-api-key`, ...) and key-like
+    /// query parameters are stored as `[redacted]`. Requests to `/health`,
+    /// `/status`, `/metrics` and `/seen` are not recorded.
+    ///
+    /// While recording, request bodies are read in full before handling, so
+    /// request streaming is lost; response streaming is unaffected.
+    pub fn record_requests(mut self, record: bool) -> Self {
+        self.record_requests = record;
+        self
+    }
+
+    /// Also serve the record over HTTP at `GET /seen` (implies
+    /// [`record_requests`](Self::record_requests)). Mirrors `--seen` on the
+    /// CLI; useful when the test driving the server is not Rust.
+    ///
+    /// Answers loopback clients only (others get 404). `?clear=1` empties the
+    /// record after returning it; `?kind=http` or `?kind=websocket` filters.
+    pub fn seen_endpoint(mut self, enabled: bool) -> Self {
+        self.seen_endpoint = enabled;
+        self
+    }
+
     /// Bind the listener and start serving.
     ///
     /// Returns as soon as the socket is bound, so the server is ready for
@@ -269,6 +318,14 @@ impl MockServerBuilder {
         if let Some(mb) = self.max_body_mb {
             config.max_body_mb = mb;
         }
+        if self.seen_endpoint {
+            config.seen = true;
+        }
+        let recorder = if self.record_requests || config.seen {
+            recorder::Recorder::enabled_default()
+        } else {
+            recorder::Recorder::disabled()
+        };
 
         let registry = provider::init_registry_with_options(&self.config_dir, self.isolated);
 
@@ -276,8 +333,14 @@ impl MockServerBuilder {
 
         // `None` for metrics: install_recorder() is process-global and errors
         // on a second call, which would break parallel instances.
-        let app =
-            server::create_app_with_shutdown(config, None, registry, ws_shutdown.clone()).await;
+        let app = server::create_app_with_recorder(
+            config,
+            None,
+            registry,
+            ws_shutdown.clone(),
+            recorder.clone(),
+        )
+        .await;
 
         use axum::serve::ListenerExt;
         let listener = listener.tap_io(server::configure_accepted_socket);
@@ -286,12 +349,15 @@ impl MockServerBuilder {
         let ws_shutdown_for_task = ws_shutdown.clone();
         let handle = tokio::spawn(async move {
             let trigger = ws_shutdown_for_task.clone();
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                    trigger.trigger();
-                })
-                .await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+                trigger.trigger();
+            })
+            .await;
             ws_shutdown_for_task.wait_closed().await;
         });
 
@@ -299,6 +365,7 @@ impl MockServerBuilder {
             addr,
             shutdown: Some(shutdown_tx),
             ws_shutdown,
+            recorder,
             handle: Some(handle),
         })
     }
@@ -315,6 +382,7 @@ pub struct MockServer {
     addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
     ws_shutdown: websocket::WsShutdown,
+    recorder: recorder::Recorder,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -341,6 +409,24 @@ impl MockServer {
     /// Current count of active WebSocket connection tasks on this server.
     pub fn active_ws_connections(&self) -> usize {
         self.ws_shutdown.active_count()
+    }
+
+    /// Everything recorded so far, oldest first. Empty unless the server was
+    /// built with [`record_requests`](MockServerBuilder::record_requests) or
+    /// [`seen_endpoint`](MockServerBuilder::seen_endpoint).
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.recorder.snapshot()
+    }
+
+    /// Like [`requests`](Self::requests), but also empties the record in the
+    /// same step, so nothing arriving in between is lost.
+    pub fn take_requests(&self) -> Vec<RecordedRequest> {
+        self.recorder.take()
+    }
+
+    /// Empty the record, e.g. between the setup and the action under test.
+    pub fn clear_requests(&self) {
+        self.recorder.clear();
     }
 
     /// Stop the server and wait for it to finish.

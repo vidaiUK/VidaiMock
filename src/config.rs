@@ -48,6 +48,11 @@ pub struct AppConfig {
     /// Env: `VIDAIMOCK_MAX_BODY_MB`; CLI: `--max-body-mb`.
     #[serde(default = "default_max_body_mb")]
     pub max_body_mb: u64,
+    /// Record what the server receives and serve it at `GET /seen`
+    /// (loopback clients only). Off by default.
+    /// Env: `VIDAIMOCK_SEEN`; CLI: `--seen`.
+    #[serde(default)]
+    pub seen: bool,
 }
 
 fn default_max_body_mb() -> u64 {
@@ -138,6 +143,12 @@ pub struct Cli {
     /// Largest request body accepted, in MiB (default 32). Larger bodies get 413.
     #[arg(long)]
     pub max_body_mb: Option<u64>,
+
+    /// Record every request and WebSocket message received and list them at
+    /// `GET /seen` (`?clear=1` empties the list). Answers loopback clients
+    /// only; credentials are redacted. Equivalent env var: `VIDAIMOCK_SEEN=true`.
+    #[arg(long)]
+    pub seen: bool,
 }
 
 impl AppConfig {
@@ -172,6 +183,7 @@ impl AppConfig {
             content_type: None,
             isolated,
             max_body_mb: None,
+            seen: false,
         };
         Self::build_config(args)
     }
@@ -223,6 +235,9 @@ impl AppConfig {
         }
         if let Some(mb) = args.max_body_mb {
             config.max_body_mb = mb;
+        }
+        if args.seen {
+            config.seen = true;
         }
 
         config.response_file = args.response_file;

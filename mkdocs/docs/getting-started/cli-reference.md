@@ -25,6 +25,7 @@ Usage: vidaimock [OPTIONS]
 | `--format <FORMAT>` | — | Response format for default endpoints (`openai`, `anthropic`, …). |
 | `--content-type <TYPE>` | — | Override the `Content-Type` header. |
 | `--max-body-mb <MB>` | `32` | Largest request body accepted; larger bodies get 413. Env: `VIDAIMOCK_MAX_BODY_MB`; TOML: `max_body_mb`. |
+| `--seen` | `false` | Record every request and WebSocket message received and serve them at `GET /seen` (loopback clients only). Env: `VIDAIMOCK_SEEN=true`; TOML: `seen = true`. |
 | `-h, --help` | — | Print help. |
 | `-V, --version` | — | Print version. |
 
@@ -88,6 +89,7 @@ They override the configured defaults **for that single request**.
 | `GET /health` | Liveness — `{"status":"ok"}`. |
 | `GET /status` | Effective config (secrets redacted). |
 | `GET /metrics` | Prometheus metrics (when metrics enabled). |
+| `GET /seen` | With `--seen`: what the mock received, oldest first. `?clear=1` returns the list and empties it; `?kind=http` or `?kind=websocket` filters. Loopback clients only (others get 404); credentials redacted; latest 1,000 entries, bodies capped at 1 MiB. |
 | `POST /error/{code}` | Provider-agnostic error simulator. |
 
 All provider endpoints are listed in the [Providers overview](../providers/index.md).

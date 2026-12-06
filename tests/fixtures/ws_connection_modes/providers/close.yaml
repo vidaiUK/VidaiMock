@@ -1,0 +1,25 @@
+name: "conn-close"
+matcher: "^/close/v1/responses"
+response_template: "openai/responses.json.j2"
+error_template: "openai/error.json.j2"
+request_mapping:
+  model: "{{ json.model | default(value='gpt-4o-mini') }}"
+websocket:
+  enabled: true
+  matcher: "^/close/v1/responses$"
+  protocol: "openai-responses"
+  connection:
+    close_after_turns: "{{ query.after | default(value='2') }}"
+    close_timing: "{{ query.timing | default(value='after_turn') }}"
+    close_code: "4000"
+    close_reason: "turn limit"
+stream:
+  enabled: true
+  frame_format: raw
+  lifecycle:
+    on_start:
+      template_path: "openai/responses_stream/start.j2"
+    on_chunk:
+      template_path: "openai/responses_stream/delta.j2"
+    on_stop:
+      template_path: "openai/responses_stream/stop.j2"

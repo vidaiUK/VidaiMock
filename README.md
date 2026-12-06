@@ -226,7 +226,7 @@ no teardown.
 
 ```toml
 [dev-dependencies]
-vidaimock = "0.4"
+vidaimock = "0.5"
 ```
 
 ```rust
@@ -248,6 +248,39 @@ async fn my_agent_calls_openai() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Same providers, same templates, same behaviour as the binary.
+
+To assert on what your system actually sent upstream (model routing, injected
+headers, fallback order), turn on recording:
+
+```rust
+let server = MockServer::builder().record_requests(true).start().await?;
+// ... exercise the system under test ...
+let requests = server.requests();
+assert_eq!(requests[0].json["model"], "gpt-4o");
+```
+
+WebSocket messages are recorded too, one entry per message, with a
+connection id. Credentials are redacted.
+
+### 👀 Seeing what the mock received (`--seen`)
+
+Tests in any language can check what reached the mock: start it with `--seen`
+(or `VIDAIMOCK_SEEN=true`) and read `GET /seen`.
+
+```bash
+vidaimock --seen
+curl -s localhost:8100/seen            # every request and WebSocket message, oldest first
+curl -s 'localhost:8100/seen?clear=1'  # return the list, then empty it
+curl -s 'localhost:8100/seen?kind=websocket'
+```
+
+Each entry has `kind` (`http` or `websocket`), `socket` (the WebSocket
+connection id), `method`, `path`, `query`, `headers`, `message` (the parsed
+JSON body or message) and `truncated`. It is off by default and answers
+loopback clients only. Credential headers and key-like query values are
+stored as `[redacted]`, the latest 1,000 entries are kept, and each body is
+capped at 1 MiB. While recording, request bodies are read in full before
+handling, so request streaming is lost; responses still stream.
 
 ### 🔐 Verify release signatures (cosign)
 
@@ -561,6 +594,35 @@ leaving plain HTTP `/v1/responses` unaffected) alongside RFC 6455 handshake erro
 - **Unsupported `Sec-WebSocket-Version` (`!= 13`)**: returns `426 Upgrade Required` with `Sec-WebSocket-Version: 13`.
 - **Missing or invalid `Sec-WebSocket-Key`, `Upgrade`, or `Connection`**: returns `400 Bad Request`.
 - **Plain HTTP `GET /v1/responses`** (no WebSocket upgrade headers): returns `405 Method Not Allowed`.
+
+**Connection failure modes** (`websocket.connection`): refuse the upgrade with
+a status, answer `101` with a bad `Sec-WebSocket-Accept`, or close the socket
+after N turns with a chosen close code. Each value is a template rendered once
+per socket with the handshake's `headers`, `path` and `query`. A gateway
+usually doesn't pass its clients' headers on, so give each failure mode its
+own provider and path:
+
+```yaml
+# providers/close_after_two.yaml: a provider only for this failure mode,
+# chosen by path, so the system under test just points at a different URL.
+websocket:
+  enabled: true
+  matcher: "^/close/v1/responses$"
+  protocol: "openai-responses"
+  connection:
+    close_after_turns: "2"          # close after 2 response.create turns
+    close_timing: "after_turn"      # or "next_turn": close during turn 3, after its first delta
+    close_code: "4000"
+    close_reason: "turn limit"
+    # refuse_status: "429"          # refuse the upgrade with this status
+    # bad_accept: "true"            # answer 101 with a wrong Sec-WebSocket-Accept
+```
+
+**Scenario files** played over the socket can also script `:vidai-ping`,
+`:vidai-close [code] [reason]`, `:vidai-cut` (drop without a close frame) and
+`:vidai-hang`; see [Scenario playback](mkdocs/docs/streaming.md#scenario-playback).
+A recorded turn replayed on the socket gets a fresh `resp_` id, and reports
+the request's own `previous_response_id`.
 
 ```bash
 # Test `echo` and `recall` on one socket with websocat:

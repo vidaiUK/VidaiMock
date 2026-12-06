@@ -11,6 +11,20 @@ authoritative record of what shipped.
     The repo's `CHANGELOG.md` is currently behind the tags (it stops at
     0.1.0). This page reflects the actual released tags `v0.1.0` … `v0.2.7`.
 
+## v0.5.0 — Responses API over WebSocket, and seeing what arrived
+
+- OpenAI Responses API WebSocket mode on `GET /v1/responses`: chained turns,
+  warm-ups, cancel, tool loops, `store` true and false, and 10 test scenarios
+  chosen by model name (#13, contributed by jithu974).
+- Connection failure modes per provider (`websocket.connection`): refuse the
+  upgrade, a bad accept value, or close after N turns with a chosen code.
+- Scenario files can script `:vidai-ping`, `:vidai-close`, `:vidai-cut` and
+  `:vidai-hang`, over WebSocket and HTTP.
+- Opt-in request recording: `record_requests(true)` and
+  `MockServer::requests()` in the library, `--seen` and `GET /seen` on the
+  binary (loopback only, credentials redacted) (#10).
+- Full list: `CHANGELOG.md` in the repository.
+
 ## v0.4.0 — Wire fidelity for gateway testing
 
 - Responses report the requested model on every provider, streaming or not.

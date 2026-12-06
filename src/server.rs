@@ -29,8 +29,10 @@ use crate::handlers::{
 };
 // use crate::formats::load_response; // Removed
 
+use crate::recorder::Recorder;
 use axum::{
-    extract::Request,
+    extract::{ConnectInfo, Query, Request, State},
+    http::StatusCode,
     middleware::{self, Next},
     response::IntoResponse,
     routing::{any, get, post},
@@ -71,21 +73,31 @@ pub async fn start_server(
     config.port = local_addr.port();
 
     let ws_shutdown = crate::websocket::WsShutdown::new();
+    let seen = config.seen;
     let app =
         create_app_with_shutdown(config, Some(metrics_handle), registry, ws_shutdown.clone()).await;
 
     println!("🚀 VidaiMock is running at http://{}", local_addr);
+    if seen {
+        println!(
+            "👀 Recording received requests: GET http://{}/seen (loopback clients only)",
+            local_addr
+        );
+    }
     tracing::info!("Listening on {}", local_addr);
 
     let listener = listener.tap_io(configure_accepted_socket);
 
     let shutdown_trigger = ws_shutdown.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            shutdown_trigger.trigger();
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown_trigger.trigger();
+    })
+    .await?;
 
     ws_shutdown.wait_closed().await;
 
@@ -112,18 +124,46 @@ pub async fn create_app_with_shutdown(
     registry: Arc<crate::provider::ProviderRegistry>,
     ws_shutdown: crate::websocket::WsShutdown,
 ) -> Router {
+    let recorder = if config.seen {
+        Recorder::enabled_default()
+    } else {
+        Recorder::disabled()
+    };
+    create_app_with_recorder(config, metrics_handle, registry, ws_shutdown, recorder).await
+}
+
+/// Build the router with an explicit request recorder (the library keeps a
+/// handle to it for `MockServer::requests`). `GET /seen` is served only when
+/// `config.seen` is set; recording happens whenever `recorder` is enabled.
+pub(crate) async fn create_app_with_recorder(
+    config: AppConfig,
+    metrics_handle: Option<PrometheusHandle>,
+    registry: Arc<crate::provider::ProviderRegistry>,
+    ws_shutdown: crate::websocket::WsShutdown,
+    recorder: Recorder,
+) -> Router {
     // Legacy support logic removed as we fully transition to providers for content types too
+    let recorder = if config.seen && !recorder.is_enabled() {
+        Recorder::enabled_default()
+    } else {
+        recorder
+    };
 
     let state = Arc::new(AppState {
         config: Arc::new(config.clone()),
         registry,
         ws_shutdown,
         shared_responses: Default::default(),
+        recorder: recorder.clone(),
     });
 
     let mut app = Router::new()
         .route("/health", get(health_check))
         .route("/status", get(status_handler));
+
+    if config.seen {
+        app = app.route(SEEN_PATH, get(seen_handler));
+    }
 
     // Register endpoints
     let mut registered_paths = std::collections::HashSet::new();
@@ -214,11 +254,126 @@ pub async fn create_app_with_shutdown(
     // Every method reaches the provider matcher; providers declare `methods`.
     let body_limit =
         usize::try_from(config.max_body_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
-    app.fallback(any(mock_handler))
-        .layer(axum::extract::DefaultBodyLimit::max(body_limit))
+    let app = app.fallback(any(mock_handler));
+    let app = if recorder.is_enabled() {
+        app.layer(middleware::from_fn_with_state(
+            RecordLayerState {
+                recorder,
+                body_limit,
+            },
+            record_request,
+        ))
+    } else {
+        app
+    };
+    app.layer(axum::extract::DefaultBodyLimit::max(body_limit))
         .layer(Extension(state))
         .layer(TraceLayer::new_for_http())
         .layer(middleware::from_fn(track_metrics))
+}
+
+const SEEN_PATH: &str = "/seen";
+
+/// The mock's own endpoints; requests to them are not recorded.
+const UNRECORDED_PATHS: &[&str] = &[SEEN_PATH, "/health", "/status", "/metrics"];
+
+#[derive(Clone)]
+struct RecordLayerState {
+    recorder: Recorder,
+    body_limit: usize,
+}
+
+/// Record each plain HTTP request before it is handled, so a test can see a
+/// request even when its handler hangs. WebSocket upgrades are skipped here:
+/// the transport records each message on the connection instead.
+async fn record_request(
+    State(layer): State<RecordLayerState>,
+    req: Request,
+    next: Next,
+) -> axum::response::Response {
+    let path = req.uri().path().to_owned();
+    let is_upgrade = req
+        .headers()
+        .get(axum::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if is_upgrade || UNRECORDED_PATHS.contains(&path.as_str()) {
+        return next.run(req).await;
+    }
+
+    // Buffering the body is what lets it be recorded; it costs request
+    // streaming while recording is on (documented in the README).
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, layer.body_limit).await {
+        Ok(b) => b,
+        Err(e) => {
+            let too_large = std::error::Error::source(&e)
+                .and_then(|s| s.downcast_ref::<http_body_util::LengthLimitError>())
+                .is_some();
+            let status = if too_large {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return (status, status.canonical_reason().unwrap_or_default()).into_response();
+        }
+    };
+    layer.recorder.record_http(
+        parts.method.as_str(),
+        &path,
+        parts.uri.query(),
+        &parts.headers,
+        &bytes,
+    );
+    next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+        .await
+}
+
+/// `GET /seen`: what the server has received, oldest first, as JSON.
+/// `?clear=1` empties the record after returning it; `?kind=http` or
+/// `?kind=websocket` filters. Loopback clients only: anyone else gets 404, as
+/// if the endpoint did not exist, since bodies can hold sensitive data.
+async fn seen_handler(
+    Extension(state): Extension<Arc<AppState>>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+    req: Request,
+) -> axum::response::Response {
+    // Absent when the router is served without connect info: treat as remote.
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|ConnectInfo(addr)| *addr);
+    if !is_loopback_peer(peer) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let clear = params
+        .get("clear")
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+    let entries = if clear {
+        state.recorder.take()
+    } else {
+        state.recorder.snapshot()
+    };
+    let kind = params.get("kind").map(String::as_str);
+    let body: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| e.to_json())
+        .filter(|j| match kind {
+            Some(k) => j["kind"] == k,
+            None => true,
+        })
+        .collect();
+    axum::Json(body).into_response()
+}
+
+/// Only loopback peers may read `/seen`; an unknown peer counts as remote.
+fn is_loopback_peer(peer: Option<std::net::SocketAddr>) -> bool {
+    peer.is_some_and(|addr| match addr.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback(),
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    })
 }
 
 async fn track_metrics(req: Request, next: Next) -> impl IntoResponse {
@@ -272,6 +427,31 @@ mod tests {
     use std::path::PathBuf;
     use tower::ServiceExt; // for oneshot
 
+    #[test]
+    fn seen_answers_loopback_peers_only() {
+        let p = |s: &str| Some(s.parse::<std::net::SocketAddr>().unwrap());
+        assert!(is_loopback_peer(p("127.0.0.1:5000")));
+        assert!(is_loopback_peer(p("127.8.9.10:5000")));
+        assert!(is_loopback_peer(p("[::1]:5000")));
+        assert!(is_loopback_peer(p("[::ffff:127.0.0.1]:5000")));
+        assert!(!is_loopback_peer(p("10.0.0.5:5000")));
+        assert!(!is_loopback_peer(p("192.168.1.2:5000")));
+        assert!(!is_loopback_peer(p("[::ffff:10.0.0.5]:5000")));
+        assert!(!is_loopback_peer(None), "no connect info counts as remote");
+    }
+
+    #[tokio::test]
+    async fn seen_is_refused_without_connect_info() {
+        let mut config = get_test_config();
+        config.seen = true;
+        let app = create_app(config, None, get_test_registry()).await;
+        let resp = app
+            .oneshot(Request::get("/seen").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
     fn get_test_config() -> AppConfig {
         AppConfig {
             host: "127.0.0.1".to_string(),
@@ -291,6 +471,7 @@ mod tests {
             }],
             response_file: None,
             max_body_mb: 32,
+            seen: false,
             chaos: crate::config::ChaosConfig {
                 enabled: false,
                 drop_pct: 0.0,

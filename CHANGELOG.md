@@ -6,7 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.5.0] - 2026-12-06
 ### Added
+- Request recording (#10). Library: `MockServerBuilder::record_requests(true)`,
+  then `MockServer::requests()`, `take_requests()` and `clear_requests()`,
+  returning `RecordedRequest` (`seq`, `kind`, `socket`, `method`, `path`,
+  `query`, `headers`, `body`, `json`, `truncated`). Binary: `--seen`
+  (`VIDAIMOCK_SEEN`, TOML `seen`) serves the same record at `GET /seen`
+  (`?clear=1`, `?kind=http|websocket`), to loopback clients only; library:
+  `seen_endpoint(true)`. Off by default. WebSocket connections are recorded
+  one entry per client message with a connection id. Keeps the latest 1,000
+  entries and 1 MiB per body; credential headers and key-like query values
+  are stored as `[redacted]`; `/health`, `/status`, `/metrics` and `/seen`
+  are not recorded. While recording, request bodies are buffered, so request
+  streaming is lost.
+- `websocket.connection` in provider YAML: `refuse_status`, `bad_accept`,
+  and `close_after_turns` with `close_timing` (`after_turn` or `next_turn`),
+  `close_code` and `close_reason`. Templates rendered once per socket from the
+  handshake's headers, path and query.
+- Scenario directives `:vidai-ping`, `:vidai-close [code] [reason]`,
+  `:vidai-cut` and `:vidai-hang`. Over WebSocket they send a ping, a close
+  frame, drop the socket, or stop the turn; over HTTP, close ends the stream,
+  cut aborts it mid-body, hang keeps it open, and ping is ignored.
 - OpenAI Responses API WebSocket mode (`GET /v1/responses`) built on `tokio-tungstenite` over Hyper upgrades with path-based multi-provider WebSocket routing, RFC 6455 handshake validation, `permessage-deflate` rejection, `TCP_NODELAY`, `max_body_mb` frame/message limits (including unlimited `max_body_mb: 0`), RFC 6455 close codes (`1009`/`1007`/`1002`), bounded send/flush/close I/O, and graceful shutdown task tracking (`WsShutdown`, `MockServer::active_ws_connections`).
 - Provider schema fields `websocket.warmup_template` (`openai/responses_stream/warmup.j2`) and `websocket.cancel_template` (`openai/responses_stream/cancel.j2`) in `config/providers/openai_responses.yaml`, computed warm-up (`generate: false`) input token estimation, and 1-based per-socket `ws_turn` template/scenario variable.
 - Declarative YAML WebSocket scenario definitions (`websocket.scenarios.definitions` and `fallback_to_provider`) supporting `response_model`, `input_tokens`/`output_tokens` overrides, standalone `error` events, terminal `response.failed` outcomes (`stop.j2`), `delta_delay_ms` pacing, `last_user`/`first_user`/`static` text sources, UTF-8-safe fixed-width `chunk_chars` splitting, and transport fault primitives (`stop_after_deltas`, `turn_action: "hang" | "drop"`, `fragment_event` / `fragment_count`, and `split_writes`)—wiring all 10 scenarios (`default`, `fail`, `error`, `slow`, `echo`, `recall`, `hang`, `drop`, `fragmented`, `split`) in `config/providers/openai_responses.yaml`.
@@ -15,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Wire-level, unit, and integration tests covering all 10 WebSocket scenarios, `SocketStream` 1-byte write chunking, RFC 6455 multi-fragment frames with interleaved `Ping`, handshake/close-code handling, concurrency/shutdown cleanup (`tests/websocket.rs` across `handshake`, `scenarios`, `concurrency`, `protocol` with `tests/fixtures/`), and plain HTTP `/v1/responses` non-regression (`tests/routes.rs`), alongside scenario/handshake documentation in `README.md` and `mkdocs/docs/providers/openai.md`.
 
 ### Changed
+- Recorded scenario playback on a WebSocket reports the request's own
+  `previous_response_id` (or `null`) instead of the one in the recording.
 - HTTP-visible updates to `/v1/responses` (`config/providers/openai_responses.yaml` and OpenAI Responses templates):
   - Added `error_template: "openai/error.json.j2"` so HTTP error responses return OpenAI JSON error envelopes.
   - Added `response_headers` emitting `x-request-id` (`req_...`) on responses and conditional `Retry-After: 2` on `429`/`503` responses (and inserted `status_code` into Tera context before rendering `response_headers` on non-streaming scenario errors).

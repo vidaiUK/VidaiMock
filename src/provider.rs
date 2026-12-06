@@ -105,6 +105,38 @@ pub struct ProviderWebSocketConfig {
     /// Keeps `model`-based scenario matching isolated from plain HTTP routes on the same provider.
     #[serde(default)]
     pub scenarios: Option<ScenarioConfig>,
+    /// Connection-level failure modes, chosen per socket. Every value is a
+    /// Tera template rendered once at the upgrade with the handshake context
+    /// (`headers`, `path`, `query`), so a provider can pick by path or key.
+    #[serde(default)]
+    pub connection: Option<WsConnectionConfig>,
+}
+
+/// `websocket.connection`: how the socket itself misbehaves.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WsConnectionConfig {
+    /// Refuse the upgrade with this HTTP status (4xx/5xx) and the provider's
+    /// error body. Empty or anything else: accept.
+    #[serde(default)]
+    pub refuse_status: Option<String>,
+    /// `true`: answer 101 with a wrong `Sec-WebSocket-Accept`, which clients
+    /// must reject.
+    #[serde(default)]
+    pub bad_accept: Option<String>,
+    /// Close the socket after this many `response.create` turns (warm-ups
+    /// included). Empty or 0: never.
+    #[serde(default)]
+    pub close_after_turns: Option<String>,
+    /// `after_turn` (default): close once turn N has finished.
+    /// `next_turn`: let turn N+1 start, then close after its first delta.
+    #[serde(default)]
+    pub close_timing: Option<String>,
+    /// Close code to send (default 1000).
+    #[serde(default)]
+    pub close_code: Option<String>,
+    /// Close reason to send (default empty).
+    #[serde(default)]
+    pub close_reason: Option<String>,
 }
 
 fn validate_websocket_config(config: &ProviderConfig) -> Result<(), Box<dyn std::error::Error>> {

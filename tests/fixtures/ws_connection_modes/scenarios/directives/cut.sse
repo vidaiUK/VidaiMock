@@ -1,0 +1,15 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_rec","object":"response","status":"in_progress","model":"rec"}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_1","delta":"Hel"}
+
+:vidai-delay 50
+:vidai-cut
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_1","delta":"lo"}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_rec","object":"response","status":"completed","model":"rec","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}
+

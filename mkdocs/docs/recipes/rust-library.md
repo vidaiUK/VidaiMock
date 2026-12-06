@@ -16,7 +16,7 @@ of downloading a binary, picking a free port, spawning a process, polling
 
 ```toml
 [dev-dependencies]
-vidaimock = "0.4"
+vidaimock = "0.5"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -155,6 +155,42 @@ client.post(format!("{}/v1/chat/completions", server.base_url()))
 This is how gateway and router projects rehearse their failure gates: point the
 system under test at the mock, raise the latency past its timeout, and confirm
 it fails closed rather than silently passing.
+
+## Recording requests
+
+Gateways, routers and proxies are judged by *how* they call upstream. Turn on
+recording and assert on the requests the mock received:
+
+```rust
+let server = MockServer::builder()
+    .record_requests(true)
+    .start()
+    .await?;
+
+// ... exercise the system under test ...
+
+let requests = server.requests();
+assert_eq!(requests[0].path, "/v1/chat/completions");
+assert_eq!(requests[0].json["model"], "gpt-4o");
+assert_eq!(requests[0].header("x-request-source"), Some("gateway"));
+```
+
+- Each `RecordedRequest` carries `seq`, `kind` (`Http` or `WebSocket`),
+  `socket` (the WebSocket connection id), `method`, `path`, `query`,
+  `headers`, `body`, `json` and `truncated`.
+- WebSocket connections are recorded one entry per client message, all
+  sharing a `socket` id. The handshake itself is not an entry.
+- `take_requests()` returns the record and empties it in one step;
+  `clear_requests()` just empties it.
+- Credential headers (`authorization`, `x-api-key`, `api-key`, ...) and
+  key-like query values are stored as `[redacted]`. Requests to `/health`,
+  `/status`, `/metrics` and `/seen` are not recorded.
+- The latest 1,000 entries are kept and each body is capped at 1 MiB.
+- While recording, request bodies are read in full before handling, so
+  request streaming is lost; responses still stream.
+
+`seen_endpoint(true)` also serves the record at `GET /seen` (loopback only),
+like `--seen` on the binary, for test code that isn't Rust.
 
 ## Error handling
 
