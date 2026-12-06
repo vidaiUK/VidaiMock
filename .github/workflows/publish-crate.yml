@@ -31,12 +31,18 @@ jobs:
     env:
       TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      # Actions are pinned to commit SHAs: this job can obtain a crates.io
+      # publish token, so a moved tag must not be able to change what runs.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ env.TAG }}
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        # rustup is preinstalled on GitHub's Ubuntu runners; no third-party action needed.
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
 
       - name: Check the tag matches Cargo.toml
         id: version
@@ -69,7 +75,7 @@ jobs:
       - name: Authenticate with crates.io
         if: steps.exists.outputs.published != 'true'
         id: auth
-        uses: rust-lang/crates-io-auth-action@v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish
         if: steps.exists.outputs.published != 'true'
