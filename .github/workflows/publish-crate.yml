@@ -1,0 +1,78 @@
+name: Publish crate
+
+# Publishes the crate to crates.io for each release tag, using crates.io
+# Trusted Publishing: GitHub's OIDC token is exchanged for a short-lived
+# crates.io token, so no long-lived registry token is stored in this repo.
+# crates.io must list this repository and this workflow file
+# (publish-crate.yml) as a trusted publisher for the `vidaimock` crate.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  # Re-publish an existing tag, e.g. if the tag run failed or predates this workflow.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to publish (e.g. v0.5.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: cargo publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # needed to request the OIDC token for Trusted Publishing
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check the tag matches Cargo.toml
+        id: version
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="vidaimock"))')
+          if [ "v${version}" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match Cargo.toml version $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Skip if this version is already on crates.io
+        id: exists
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -A 'vidaimock-release-workflow' \
+            "https://crates.io/api/v1/crates/vidaimock/${VERSION}")
+          if [ "$code" = "200" ]; then
+            echo "vidaimock ${VERSION} is already published; nothing to do."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate with crates.io
+        if: steps.exists.outputs.published != 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish
+        if: steps.exists.outputs.published != 'true'
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
