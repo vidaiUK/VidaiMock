@@ -94,6 +94,7 @@ nav:
       - Other Providers: providers/others.md
   - Features:
       - Streaming: streaming.md
+      - WebSocket Mode: websocket.md
       - Tool Calling: tool-calling.md
       - Agentic Workflow Testing: agentic-testing.md
       - Chaos & Error Injection: chaos-and-errors.md

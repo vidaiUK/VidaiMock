@@ -64,6 +64,8 @@ curl -N http://localhost:8100/v1/responses -H "Content-Type: application/json" \
 
 ### WebSocket mode (`ws://.../v1/responses`)
 
+The full guide, with examples, is in [WebSocket Mode](../websocket.md). In short:
+
 `GET /v1/responses` also accepts WebSocket upgrades (including `OpenAI-Beta: responses_websockets=...` headers used by Codex and OpenAI SDKs):
 
 - Send `{"type": "response.create", ...}` text frames and receive each Responses API lifecycle event as an individual JSON text frame.
