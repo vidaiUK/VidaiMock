@@ -153,6 +153,22 @@ async fn anthropic_usage_override_message_and_stream() {
 }
 
 #[tokio::test]
+async fn usage_override_json_form() {
+    let s = server().await;
+    let body = json!({"model": "claude-sonnet-4-5", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]});
+    let h = [(
+        "X-Vidai-Usage",
+        r#"{"input":100,"output":20,"cached":30,"cache_write":40}"#,
+    )];
+    let v = post(&s, "/v1/messages", body, &h).await;
+    let u = &v["usage"];
+    assert_eq!(u["input_tokens"], 100);
+    assert_eq!(u["output_tokens"], 20);
+    assert_eq!(u["cache_read_input_tokens"], 30);
+    assert_eq!(u["cache_creation_input_tokens"], 40);
+}
+
+#[tokio::test]
 async fn gemini_usage_override_with_cache_and_thinking() {
     let s = server().await;
     let v = post(

@@ -1,6 +1,7 @@
 {#- Provider-native usage blocks.
 
-    `o` is the X-Vidai-Usage override (an object, possibly empty) with keys:
+    `o` is the parsed X-Vidai-Usage header (an object, possibly empty; the
+    header itself is `input=100,output=20` or a JSON object) with keys:
       input        prompt/input tokens
       output       completion/output tokens
       cached       tokens read from the prompt cache

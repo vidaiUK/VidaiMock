@@ -78,21 +78,52 @@ impl Replacer {
 }
 
 /// Parse `X-Vidai-Usage: input=120,output=30,cached=100,reasoning=12,cache_write=0`
-/// into an object templates read as `usage_override`. Unknown keys and bad
-/// numbers are ignored; no header gives an empty object.
+/// (or the same as a JSON object, `{"input":120,"output":30}`) into an object
+/// templates read as `usage_override`. No header gives an empty object.
+/// Unknown keys and values that are not whole numbers are skipped with a
+/// warning, so a typo does not pass silently for the default usage.
 pub fn usage_override(headers: &HashMap<String, String>) -> serde_json::Map<String, Value> {
     const KEYS: &[&str] = &["input", "output", "cached", "cache_write", "reasoning"];
     let mut out = serde_json::Map::new();
     let Some(raw) = headers.get("x-vidai-usage") else {
         return out;
     };
-    for pair in raw.split(',') {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
-        let k = k.trim().to_ascii_lowercase();
-        if let (true, Ok(n)) = (KEYS.contains(&k.as_str()), v.trim().parse::<u64>()) {
-            out.insert(k, Value::from(n));
+    let pairs: Vec<(String, Option<u64>)> = if raw.trim_start().starts_with('{') {
+        match serde_json::from_str::<serde_json::Map<String, Value>>(raw) {
+            Ok(obj) => obj
+                .into_iter()
+                .map(|(k, v)| {
+                    let n = v
+                        .as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()));
+                    (k, n)
+                })
+                .collect(),
+            Err(e) => {
+                tracing::warn!("Ignoring X-Vidai-Usage {:?}: not a JSON object: {}", raw, e);
+                return out;
+            }
+        }
+    } else {
+        raw.split(',')
+            .filter(|p| !p.trim().is_empty())
+            .map(|pair| match pair.split_once('=') {
+                Some((k, v)) => (k.to_string(), v.trim().parse::<u64>().ok()),
+                None => (pair.to_string(), None),
+            })
+            .collect()
+    };
+    for (k, n) in pairs {
+        let key = k.trim().to_ascii_lowercase();
+        match (KEYS.contains(&key.as_str()), n) {
+            (true, Some(n)) => {
+                out.insert(key, Value::from(n));
+            }
+            _ => tracing::warn!(
+                "Ignoring X-Vidai-Usage entry {:?}: expected one of {} with a whole number",
+                k.trim(),
+                KEYS.join(", ")
+            ),
         }
     }
     out
@@ -220,5 +251,43 @@ pub(crate) fn extract_last_user_text(input: &Value) -> Option<String> {
         Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
         Value::Array(items) => items.iter().rev().find_map(extract_item_user_text),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage(raw: &str) -> serde_json::Map<String, Value> {
+        let headers = HashMap::from([("x-vidai-usage".to_string(), raw.to_string())]);
+        usage_override(&headers)
+    }
+
+    #[test]
+    fn usage_header_key_value_form() {
+        let u = usage("input=100, output=20,cached=30,CACHE_WRITE=40,reasoning=5");
+        assert_eq!(
+            Value::Object(u),
+            serde_json::json!({"input": 100, "output": 20, "cached": 30, "cache_write": 40, "reasoning": 5})
+        );
+    }
+
+    #[test]
+    fn usage_header_json_form() {
+        let u = usage(r#"{"input":100,"output":20,"cached":30,"cache_write":"40"}"#);
+        assert_eq!(
+            Value::Object(u),
+            serde_json::json!({"input": 100, "output": 20, "cached": 30, "cache_write": 40})
+        );
+    }
+
+    #[test]
+    fn usage_header_skips_bad_entries_and_keeps_good_ones() {
+        let u = usage("input=100,output=abc,bogus=3,cached");
+        assert_eq!(Value::Object(u), serde_json::json!({"input": 100}));
+        let u = usage(r#"{"input":-1,"output":2.5,"cached":7,"x":1}"#);
+        assert_eq!(Value::Object(u), serde_json::json!({"cached": 7}));
+        assert!(usage("{not json").is_empty());
+        assert!(usage("").is_empty());
     }
 }
