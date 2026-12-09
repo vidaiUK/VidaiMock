@@ -153,6 +153,7 @@ pub struct MockServerBuilder {
     max_body_mb: Option<u64>,
     record_requests: bool,
     seen_endpoint: bool,
+    strip_path_prefix: Option<String>,
 }
 
 impl MockServerBuilder {
@@ -166,6 +167,7 @@ impl MockServerBuilder {
             max_body_mb: None,
             record_requests: false,
             seen_endpoint: false,
+            strip_path_prefix: None,
         }
     }
 
@@ -222,6 +224,15 @@ impl MockServerBuilder {
     /// `"realistic"`, or `"debug"`. Mirrors `--mode` on the CLI.
     pub fn mode(mut self, mode: impl Into<String>) -> Self {
         self.mode = Some(mode.into());
+        self
+    }
+
+    /// Regex for a leading path prefix to ignore when routing: with
+    /// `"/d/[^/]+"`, `/d/a/v1/messages` is served as `/v1/messages`, and the
+    /// recorded request keeps the full path. Mirrors `--strip-path-prefix` on
+    /// the CLI. Unset by default; an invalid regex fails [`start`](Self::start).
+    pub fn strip_path_prefix(mut self, pattern: impl Into<String>) -> Self {
+        self.strip_path_prefix = Some(pattern.into());
         self
     }
 
@@ -320,6 +331,11 @@ impl MockServerBuilder {
         }
         if self.seen_endpoint {
             config.seen = true;
+        }
+        if let Some(prefix) = &self.strip_path_prefix {
+            config::compile_path_prefix(prefix)
+                .map_err(|e| Error::Config(format!("invalid strip_path_prefix: {e}")))?;
+            config.strip_path_prefix = Some(prefix.clone());
         }
         let recorder = if self.record_requests || config.seen {
             recorder::Recorder::enabled_default()

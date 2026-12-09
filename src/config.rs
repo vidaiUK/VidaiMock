@@ -53,6 +53,17 @@ pub struct AppConfig {
     /// Env: `VIDAIMOCK_SEEN`; CLI: `--seen`.
     #[serde(default)]
     pub seen: bool,
+    /// Regex for a leading path prefix to ignore when routing, e.g.
+    /// `/d/[^/]+` serves `/d/<anything>/v1/messages` as `/v1/messages`.
+    /// `/seen` still records the full path. Unset by default.
+    /// Env: `VIDAIMOCK_STRIP_PATH_PREFIX`; CLI: `--strip-path-prefix`.
+    #[serde(default)]
+    pub strip_path_prefix: Option<String>,
+}
+
+/// Compile `strip_path_prefix`, anchored at the start of the path.
+pub fn compile_path_prefix(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    regex::Regex::new(&format!("^(?:{pattern})"))
 }
 
 fn default_max_body_mb() -> u64 {
@@ -149,6 +160,14 @@ pub struct Cli {
     /// only; credentials are redacted. Equivalent env var: `VIDAIMOCK_SEEN=true`.
     #[arg(long)]
     pub seen: bool,
+
+    /// Regex for a leading path prefix to ignore when routing, so one mock can
+    /// serve several base URLs: `--strip-path-prefix '/d/[^/]+'` answers
+    /// `/d/a/v1/messages` and `/d/b/v1/messages` as `/v1/messages`, and
+    /// `/seen` shows which was called. Equivalent env var:
+    /// `VIDAIMOCK_STRIP_PATH_PREFIX`.
+    #[arg(long)]
+    pub strip_path_prefix: Option<String>,
 }
 
 impl AppConfig {
@@ -184,6 +203,7 @@ impl AppConfig {
             isolated,
             max_body_mb: None,
             seen: false,
+            strip_path_prefix: None,
         };
         Self::build_config(args)
     }
@@ -238,6 +258,14 @@ impl AppConfig {
         }
         if args.seen {
             config.seen = true;
+        }
+        if let Some(prefix) = args.strip_path_prefix {
+            config.strip_path_prefix = Some(prefix);
+        }
+        if let Some(prefix) = &config.strip_path_prefix {
+            compile_path_prefix(prefix).map_err(|e| {
+                config::ConfigError::Message(format!("invalid strip_path_prefix: {e}"))
+            })?;
         }
 
         config.response_file = args.response_file;

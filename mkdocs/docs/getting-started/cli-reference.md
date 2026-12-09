@@ -26,6 +26,7 @@ Usage: vidaimock [OPTIONS]
 | `--content-type <TYPE>` | — | Override the `Content-Type` header. |
 | `--max-body-mb <MB>` | `32` | Largest request body accepted; larger bodies get 413. Env: `VIDAIMOCK_MAX_BODY_MB`; TOML: `max_body_mb`. |
 | `--seen` | `false` | Record every request and WebSocket message received and serve them at `GET /seen` (loopback clients only). Env: `VIDAIMOCK_SEEN=true`; TOML: `seen = true`. |
+| `--strip-path-prefix <REGEX>` | — | Ignore a leading path prefix when routing, so one mock serves several base URLs: with `'/d/[^/]+'`, `/d/a/v1/messages` and `/d/b/v1/messages` are both served as `/v1/messages`. The match must end at a `/`; other paths are routed as before. `/seen` records the full path. Env: `VIDAIMOCK_STRIP_PATH_PREFIX`; TOML: `strip_path_prefix`. |
 | `-h, --help` | — | Print help. |
 | `-V, --version` | — | Print version. |
 
