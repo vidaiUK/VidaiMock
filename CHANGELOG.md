@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Fixed
+- `X-Vidai-Usage` also accepts a JSON object (`{"input":100,"output":20}`).
+  Before, that form was ignored and the default usage was reported with no
+  sign of why. Unknown keys and values that are not whole numbers are still
+  skipped, but now each one is logged as a warning.
 
 ## [0.5.0] - 2026-12-06
 ### Added
