@@ -266,10 +266,83 @@ pub(crate) async fn create_app_with_recorder(
     } else {
         app
     };
-    app.layer(axum::extract::DefaultBodyLimit::max(body_limit))
+    let app = app
+        .layer(axum::extract::DefaultBodyLimit::max(body_limit))
         .layer(Extension(state))
         .layer(TraceLayer::new_for_http())
-        .layer(middleware::from_fn(track_metrics))
+        .layer(middleware::from_fn(track_metrics));
+
+    // A prefix has to come off before routing, so it is stripped in an outer
+    // router that hands every request to the real one.
+    let prefix =
+        config.strip_path_prefix.as_deref().and_then(
+            |p| match crate::config::compile_path_prefix(p) {
+                Ok(re) => Some(re),
+                Err(e) => {
+                    tracing::error!("Ignoring strip_path_prefix {:?}: {}", p, e);
+                    None
+                }
+            },
+        );
+    match prefix {
+        Some(re) => Router::new()
+            .fallback_service(app)
+            .layer(middleware::from_fn_with_state(
+                Arc::new(re),
+                strip_path_prefix,
+            )),
+        None => app,
+    }
+}
+
+/// The path prefix removed by `strip_path_prefix`, kept so the recorder can
+/// report the path the request was really sent to.
+#[derive(Clone)]
+pub(crate) struct StrippedPrefix(pub String);
+
+/// The path as received: `path` with any stripped prefix put back.
+pub(crate) fn received_path(extensions: &axum::http::Extensions, path: &str) -> String {
+    match extensions.get::<StrippedPrefix>() {
+        Some(StrippedPrefix(prefix)) => format!("{prefix}{path}"),
+        None => path.to_string(),
+    }
+}
+
+/// Route `/<prefix>/v1/...` as `/v1/...` when the path starts with a match of
+/// `strip_path_prefix` that ends at a `/` (or at the end of the path).
+async fn strip_path_prefix(
+    State(re): State<Arc<regex::Regex>>,
+    mut req: Request,
+    next: Next,
+) -> axum::response::Response {
+    let path = req.uri().path();
+    let cut = re
+        .find(path)
+        .map(|m| m.end())
+        .filter(|&end| end > 0 && (end == path.len() || path[end..].starts_with('/')));
+    if let Some(end) = cut {
+        let prefix = path[..end].to_string();
+        let rest = match &path[end..] {
+            "" => "/",
+            rest => rest,
+        };
+        let path_and_query = match req.uri().query() {
+            Some(q) => format!("{rest}?{q}"),
+            None => rest.to_string(),
+        };
+        let mut parts = req.uri().clone().into_parts();
+        if let Ok(pq) = path_and_query.parse() {
+            parts.path_and_query = Some(pq);
+            if let Ok(uri) = axum::http::Uri::from_parts(parts) {
+                // Handlers route on `OriginalUri`, so it has to change too.
+                req.extensions_mut()
+                    .insert(axum::extract::OriginalUri(uri.clone()));
+                req.extensions_mut().insert(StrippedPrefix(prefix));
+                *req.uri_mut() = uri;
+            }
+        }
+    }
+    next.run(req).await
 }
 
 const SEEN_PATH: &str = "/seen";
@@ -320,7 +393,7 @@ async fn record_request(
     };
     layer.recorder.record_http(
         parts.method.as_str(),
-        &path,
+        &received_path(&parts.extensions, &path),
         parts.uri.query(),
         &parts.headers,
         &bytes,
@@ -472,6 +545,7 @@ mod tests {
             response_file: None,
             max_body_mb: 32,
             seen: false,
+            strip_path_prefix: None,
             chaos: crate::config::ChaosConfig {
                 enabled: false,
                 drop_pct: 0.0,

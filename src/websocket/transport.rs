@@ -409,7 +409,7 @@ pub(crate) async fn handle_upgrade(
 
     let ws_origin = state.recorder.ws_origin(
         parts.method.as_str(),
-        path,
+        &crate::server::received_path(&parts.extensions, path),
         parts.uri.query(),
         &parts.headers,
     );

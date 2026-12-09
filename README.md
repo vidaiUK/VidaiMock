@@ -284,6 +284,16 @@ stored as `[redacted]`, the latest 1,000 entries are kept, and each body is
 capped at 1 MiB. While recording, request bodies are read in full before
 handling, so request streaming is lost; responses still stream.
 
+Behind an LLM gateway with several deployments, give each deployment its own
+base URL and let the mock ignore the prefix, so `/seen` shows which
+deployment each request went to:
+
+```bash
+vidaimock --seen --strip-path-prefix '/d/[^/]+'
+# deployment A: api_base http://localhost:8100/d/a   deployment B: .../d/b
+curl -s localhost:8100/seen | jq -r '.[].path'   # /d/a/v1/messages, /d/b/v1/messages, ...
+```
+
 ### 🔐 Verify release signatures (cosign)
 
 Every release artefact — the bare binary, the tarball, and the Docker image — is signed with the Vidai release key, published at **<https://vidai.uk/.well-known/cosign.pub>** (served over Vidai-controlled TLS, a separate trust path from GitHub and GHCR).
